@@ -229,12 +229,6 @@ SHARED_EXPORT void AidlabSDK_set_ble_frame_result_callback(callbackBLEFrameResul
 /// @param aidlabSDK Pointer to the Aidlab SDK instance
 SHARED_EXPORT void AidlabSDK_process_ble_chunk(const uint8_t* data, int size, void* aidlabSDK);
 
-/// @brief Reports that the host platform failed to write the last SDK-produced BLE frame locally.
-///
-/// Use this only when the platform can prove that no byte of the frame reached the peer. If a fragmented frame may
-/// have been partially written, discard queued writes and disconnect so both endpoints reset their session state.
-SHARED_EXPORT void AidlabSDK_notify_ble_send_failure(void* aidlabSDK);
-
 /// Creates a new instance of Aidlab SDK.
 /// Each device should have a unique instance of AidlabSDK.
 /// This should be created upon successful connection to the device and discovery of all device's Bluetooth services.
@@ -345,7 +339,6 @@ SHARED_EXPORT void processMotionPackage(const uint8_t* data, int size, void* aid
 SHARED_EXPORT void processRespirationPackage(const uint8_t* data, int size, void* aidlabSDK);
 SHARED_EXPORT void processStepsPackage(const uint8_t* data, int size, void* aidlabSDK);
 SHARED_EXPORT void processOrientationPackage(const uint8_t* data, int size, void* aidlabSDK);
-SHARED_EXPORT void processHealthThermometerPackage(const uint8_t* data, int size, void* aidlabSDK);
 SHARED_EXPORT void processHeartRatePackage(const uint8_t* data, int size, void* aidlabSDK);
 SHARED_EXPORT void processSoundVolumePackage(const uint8_t* data, int size, void* aidlabSDK);
 SHARED_EXPORT void processNasalCannulaPackage(const uint8_t* data, int size, void* aidlabSDK);
