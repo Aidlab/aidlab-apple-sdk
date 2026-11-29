@@ -2,18 +2,31 @@
 import Foundation
 
 final class CoreBluetoothAidlabTransport: NSObject, AidlabTransport, CoreBluetoothLifecycleForwarding, CBPeripheralDelegate, @unchecked Sendable {
-    var rssi: NSNumber
+    var rssi: NSNumber {
+        get { withLock { _rssi } }
+        set { withLock { _rssi = newValue } }
+    }
 
     let peripheral: CBPeripheral
     var address: UUID { peripheral.identifier }
     var name: String? { peripheral.name }
     var mtuSize: Int { peripheral.maximumWriteValueLength(for: .withoutResponse) }
 
-    var onRSSIRead: (@Sendable (NSNumber) -> Void)?
+    var onRSSIRead: (@Sendable (NSNumber) -> Void)? {
+        get { withLock { _onRSSIRead } }
+        set { withLock { _onRSSIRead = newValue } }
+    }
 
-    var onDisconnect: ((DisconnectReason, Error?) -> Void)?
+    var onDisconnect: ((DisconnectReason, Error?) -> Void)? {
+        get { withLock { _onDisconnect } }
+        set { withLock { _onDisconnect = newValue } }
+    }
 
     private let centralManagerProvider: () -> CBCentralManager?
+    private let lock = NSLock()
+    private var _rssi: NSNumber
+    private var _onRSSIRead: (@Sendable (NSNumber) -> Void)?
+    private var _onDisconnect: ((DisconnectReason, Error?) -> Void)?
 
     private struct NotifyHandler {
         let onData: (Data) -> Void
@@ -40,6 +53,12 @@ final class CoreBluetoothAidlabTransport: NSObject, AidlabTransport, CoreBluetoo
 
     private var notifyByUuid: [CBUUID: NotifyHandler] = [:]
 
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
     init(
         peripheral: CBPeripheral,
         rssi: NSNumber,
@@ -47,7 +66,7 @@ final class CoreBluetoothAidlabTransport: NSObject, AidlabTransport, CoreBluetoo
     ) {
         self.peripheral = peripheral
         self.centralManagerProvider = centralManagerProvider
-        self.rssi = rssi
+        self._rssi = rssi
         super.init()
     }
 
@@ -60,28 +79,42 @@ final class CoreBluetoothAidlabTransport: NSObject, AidlabTransport, CoreBluetoo
     }
 
     func connect(completion: @escaping (Result<Void, Error>) -> Void) {
-        if connectCompletion != nil {
+        let centralManager = centralManagerProvider()
+        let bluetoothReady = centralManager?.state == .poweredOn
+        let alreadyConnecting: Bool = withLock {
+            if connectCompletion != nil {
+                return true
+            }
+            resetConnectionStateLocked()
+            manualDisconnectRequested = false
+            didEmitDisconnect = false
+            didReportConnected = false
+            if centralManager != nil, bluetoothReady {
+                connectCompletion = completion
+            }
+            return false
+        }
+        if alreadyConnecting {
             completion(.failure(AidlabError(message: "Already connecting")))
             return
         }
 
-        resetConnectionState()
-        manualDisconnectRequested = false
-        didEmitDisconnect = false
-        didReportConnected = false
         peripheral.delegate = self
 
-        guard let centralManager = centralManagerProvider() else {
+        guard let centralManager else {
             completion(.failure(AidlabError(message: "Central manager unavailable")))
             return
         }
+        guard bluetoothReady else {
+            completion(.failure(AidlabError(message: "Bluetooth is not powered on")))
+            return
+        }
 
-        connectCompletion = completion
         centralManager.connect(peripheral)
     }
 
     func disconnect() {
-        manualDisconnectRequested = true
+        withLock { manualDisconnectRequested = true }
         guard let centralManager = centralManagerProvider() else {
             emitDisconnect(.unknownError, error: nil)
             return
@@ -90,12 +123,18 @@ final class CoreBluetoothAidlabTransport: NSObject, AidlabTransport, CoreBluetoo
     }
 
     func readCharacteristic(_ uuid: CBUUID, completion: @escaping (Result<Data, Error>) -> Void) {
-        guard let characteristic = characteristicsByUuid[uuid] else {
+        let characteristic: CBCharacteristic? = withLock {
+            guard let characteristic = characteristicsByUuid[uuid] else {
+                return nil
+            }
+            readCompletionsByUuid[uuid, default: []].append(completion)
+            return characteristic
+        }
+        guard let characteristic else {
             completion(.failure(AidlabError(message: "Characteristic \(uuid.uuidString) unavailable")))
             return
         }
 
-        readCompletionsByUuid[uuid, default: []].append(completion)
         peripheral.readValue(for: characteristic)
     }
 
@@ -105,49 +144,76 @@ final class CoreBluetoothAidlabTransport: NSObject, AidlabTransport, CoreBluetoo
         withResponse: Bool,
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
-        guard let characteristic = characteristicsByUuid[uuid] else {
-            completion(.failure(AidlabError(message: "Characteristic \(uuid.uuidString) unavailable")))
-            return
+        enum WriteAction {
+            case unavailable
+            case unsupportedWithoutResponse
+            case unsupportedWithResponse
+            case queuedWithoutResponse
+            case writeWithResponse(CBCharacteristic)
         }
 
-        if !withResponse {
-            guard characteristic.properties.contains(.writeWithoutResponse) else {
-                completion(.failure(AidlabError(message: "Characteristic \(uuid.uuidString) does not support writes without response")))
-                return
+        let action: WriteAction = withLock {
+            guard let characteristic = characteristicsByUuid[uuid] else {
+                return .unavailable
             }
-            pendingWithoutResponseWrites.append(
-                PendingWithoutResponseWrite(
-                    characteristic: characteristic,
-                    data: data,
-                    completion: completion
+
+            if !withResponse {
+                guard characteristic.properties.contains(.writeWithoutResponse) else {
+                    return .unsupportedWithoutResponse
+                }
+                pendingWithoutResponseWrites.append(
+                    PendingWithoutResponseWrite(
+                        characteristic: characteristic,
+                        data: data,
+                        completion: completion
+                    )
                 )
-            )
-            drainWithoutResponseWrites()
-            return
+                return .queuedWithoutResponse
+            }
+
+            guard characteristic.properties.contains(.write) else {
+                return .unsupportedWithResponse
+            }
+            writeCompletionsByUuid[uuid, default: []].append(completion)
+            return .writeWithResponse(characteristic)
         }
 
-        guard characteristic.properties.contains(.write) else {
+        switch action {
+        case .unavailable:
+            completion(.failure(AidlabError(message: "Characteristic \(uuid.uuidString) unavailable")))
+        case .unsupportedWithoutResponse:
+            completion(.failure(AidlabError(message: "Characteristic \(uuid.uuidString) does not support writes without response")))
+        case .unsupportedWithResponse:
             completion(.failure(AidlabError(message: "Characteristic \(uuid.uuidString) is not writable")))
-            return
+        case .queuedWithoutResponse:
+            drainWithoutResponseWrites()
+        case let .writeWithResponse(characteristic):
+            peripheral.writeValue(data, for: characteristic, type: .withResponse)
         }
-
-        writeCompletionsByUuid[uuid, default: []].append(completion)
-        peripheral.writeValue(data, for: characteristic, type: .withResponse)
     }
 
     func startNotifications(_ uuid: CBUUID, onData: @escaping (Data) -> Void, onError: @escaping (Error) -> Void) {
-        guard let characteristic = characteristicsByUuid[uuid] else {
+        let characteristic: CBCharacteristic? = withLock {
+            guard let characteristic = characteristicsByUuid[uuid] else {
+                return nil
+            }
+            notifyByUuid[uuid] = NotifyHandler(onData: onData, onError: onError)
+            return characteristic
+        }
+        guard let characteristic else {
             onError(AidlabError(message: "Characteristic \(uuid.uuidString) unavailable"))
             return
         }
 
-        notifyByUuid[uuid] = NotifyHandler(onData: onData, onError: onError)
         peripheral.setNotifyValue(true, for: characteristic)
     }
 
     func stopNotifications(_ uuid: CBUUID) {
-        notifyByUuid.removeValue(forKey: uuid)
-        if peripheral.state == .connected, let characteristic = characteristicsByUuid[uuid] {
+        let characteristic: CBCharacteristic? = withLock {
+            notifyByUuid.removeValue(forKey: uuid)
+            return characteristicsByUuid[uuid]
+        }
+        if peripheral.state == .connected, let characteristic {
             peripheral.setNotifyValue(false, for: characteristic)
         }
     }
@@ -155,90 +221,113 @@ final class CoreBluetoothAidlabTransport: NSObject, AidlabTransport, CoreBluetoo
     // MARK: - CoreBluetoothLifecycleForwarding
 
     func notifyDidConnect() {
-        resetConnectionState()
-        manualDisconnectRequested = false
-        didReportConnected = false
+        withLock {
+            resetConnectionStateLocked()
+            manualDisconnectRequested = false
+            didReportConnected = false
+        }
         peripheral.delegate = self
         peripheral.discoverServices(nil)
     }
 
     func notifyDidFailToConnect(error: Error?) {
         let resolvedError = error ?? AidlabError(message: "Fail to connect")
-        connectCompletion?(.failure(resolvedError))
-        connectCompletion = nil
+        let completion: ((Result<Void, Error>) -> Void)? = withLock {
+            let completion = connectCompletion
+            connectCompletion = nil
+            return completion
+        }
+        completion?(.failure(resolvedError))
     }
 
     func notifyDidDisconnect(error: Error?) {
-        let reason: DisconnectReason =
-            manualDisconnectRequested ? .appDisconnected : mapDisconnectReason(error: error)
-        manualDisconnectRequested = false
+        let reason: DisconnectReason = withLock {
+            let resolved: DisconnectReason =
+                manualDisconnectRequested ? .appDisconnected : mapDisconnectReason(error: error)
+            manualDisconnectRequested = false
+            return resolved
+        }
         emitDisconnect(reason, error: error)
     }
 
     private func emitDisconnect(_ reason: DisconnectReason, error: Error?) {
-        if didEmitDisconnect {
-            return
+        struct Snapshot {
+            let onDisconnect: ((DisconnectReason, Error?) -> Void)?
+            let connectCompletion: ((Result<Void, Error>) -> Void)?
+            let readCompletions: [[(Result<Data, Error>) -> Void]]
+            let writeCompletions: [[(Result<Void, Error>) -> Void]]
+            let pendingWrites: [PendingWithoutResponseWrite]
+            let notifyHandlers: [NotifyHandler]
         }
-        didEmitDisconnect = true
+
+        let snapshot: Snapshot? = withLock {
+            guard !didEmitDisconnect else { return nil }
+            didEmitDisconnect = true
+
+            let taken = Snapshot(
+                onDisconnect: _onDisconnect,
+                connectCompletion: connectCompletion,
+                readCompletions: Array(readCompletionsByUuid.values),
+                writeCompletions: Array(writeCompletionsByUuid.values),
+                pendingWrites: pendingWithoutResponseWrites,
+                notifyHandlers: Array(notifyByUuid.values)
+            )
+            connectCompletion = nil
+            readCompletionsByUuid.removeAll(keepingCapacity: false)
+            writeCompletionsByUuid.removeAll(keepingCapacity: false)
+            pendingWithoutResponseWrites.removeAll(keepingCapacity: false)
+            notifyByUuid.removeAll(keepingCapacity: false)
+            resetConnectionStateLocked()
+            return taken
+        }
+        guard let snapshot else { return }
 
         // Tell the SDK about the disconnect first. This makes `didDisconnect` the primary
         // signal for a connection teardown and avoids spamming `didReceiveError` with
         // secondary failures caused by the disconnect (in-flight reads/writes, etc.).
-        onDisconnect?(reason, error)
+        snapshot.onDisconnect?(reason, error)
 
         let disconnectedError = error ?? AidlabError(message: "Disconnected")
-
-        if let connectCompletion {
-            connectCompletion(.failure(disconnectedError))
-            self.connectCompletion = nil
-        }
-
-        for (_, completions) in readCompletionsByUuid {
+        snapshot.connectCompletion?(.failure(disconnectedError))
+        for completions in snapshot.readCompletions {
             for completion in completions {
                 completion(.failure(disconnectedError))
             }
         }
-        readCompletionsByUuid.removeAll(keepingCapacity: false)
-
-        for (_, completions) in writeCompletionsByUuid {
+        for completions in snapshot.writeCompletions {
             for completion in completions {
                 completion(.failure(disconnectedError))
             }
         }
-        writeCompletionsByUuid.removeAll(keepingCapacity: false)
-
-        let pendingWrites = pendingWithoutResponseWrites
-        pendingWithoutResponseWrites.removeAll(keepingCapacity: false)
-        for pendingWrite in pendingWrites {
+        for pendingWrite in snapshot.pendingWrites {
             pendingWrite.completion(.failure(disconnectedError))
         }
-
-        for (_, handler) in notifyByUuid {
+        for handler in snapshot.notifyHandlers {
             handler.onError(disconnectedError)
         }
-        notifyByUuid.removeAll(keepingCapacity: false)
-
-        resetConnectionState()
     }
 
-    private func resetConnectionState() {
+    private func resetConnectionStateLocked() {
         characteristicsByUuid.removeAll(keepingCapacity: false)
         pendingServicesCount = 0
         didReportConnected = false
     }
 
     private func drainWithoutResponseWrites() {
-        guard peripheral.canSendWriteWithoutResponse, !pendingWithoutResponseWrites.isEmpty else {
-            return
+        while true {
+            guard peripheral.canSendWriteWithoutResponse else { return }
+            let pendingWrite: PendingWithoutResponseWrite? = withLock {
+                guard !pendingWithoutResponseWrites.isEmpty else { return nil }
+                return pendingWithoutResponseWrites.removeFirst()
+            }
+            guard let pendingWrite else { return }
+            peripheral.writeValue(
+                pendingWrite.data,
+                for: pendingWrite.characteristic,
+                type: .withoutResponse
+            )
+            pendingWrite.completion(.success(()))
         }
-
-        let pendingWrite = pendingWithoutResponseWrites.removeFirst()
-        peripheral.writeValue(
-            pendingWrite.data,
-            for: pendingWrite.characteristic,
-            type: .withoutResponse
-        )
-        pendingWrite.completion(.success(()))
     }
 
     private func mapDisconnectReason(error: Error?) -> DisconnectReason {
@@ -253,97 +342,144 @@ final class CoreBluetoothAidlabTransport: NSObject, AidlabTransport, CoreBluetoo
         return .unknownError
     }
 
+    private func failConnectDiscovery(_ error: Error) {
+        let completion: ((Result<Void, Error>) -> Void)? = withLock {
+            let completion = connectCompletion
+            connectCompletion = nil
+            return completion
+        }
+        centralManagerProvider()?.cancelPeripheralConnection(peripheral)
+        completion?(.failure(error))
+    }
+
     // MARK: - CBPeripheralDelegate
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         if let error {
-            connectCompletion?(.failure(error))
-            connectCompletion = nil
+            failConnectDiscovery(error)
             return
         }
 
         guard let services = peripheral.services else {
-            connectCompletion?(.failure(AidlabError(message: "No services are available.")))
-            connectCompletion = nil
+            failConnectDiscovery(AidlabError(message: "No services are available."))
             return
         }
 
-        pendingServicesCount = services.count
+        let immediateCompletion: ((Result<Void, Error>) -> Void)? = withLock {
+            pendingServicesCount = services.count
+            if pendingServicesCount == 0, !didReportConnected {
+                didReportConnected = true
+                let completion = connectCompletion
+                connectCompletion = nil
+                return completion
+            }
+            return nil
+        }
         for service in services {
             peripheral.discoverCharacteristics(nil, for: service)
         }
-
-        if pendingServicesCount == 0, !didReportConnected {
-            didReportConnected = true
-            connectCompletion?(.success(()))
-            connectCompletion = nil
-        }
+        immediateCompletion?(.success(()))
     }
 
     func peripheral(_: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         if let error {
-            connectCompletion?(.failure(error))
-            connectCompletion = nil
+            failConnectDiscovery(error)
             return
         }
 
-        if let characteristics = service.characteristics {
-            for characteristic in characteristics {
-                characteristicsByUuid[characteristic.uuid] = characteristic
+        let completion: ((Result<Void, Error>) -> Void)? = withLock {
+            if let characteristics = service.characteristics {
+                for characteristic in characteristics {
+                    characteristicsByUuid[characteristic.uuid] = characteristic
+                }
             }
-        }
 
-        pendingServicesCount -= 1
-        if pendingServicesCount == 0, !didReportConnected {
-            didReportConnected = true
-            connectCompletion?(.success(()))
-            connectCompletion = nil
+            pendingServicesCount -= 1
+            if pendingServicesCount == 0, !didReportConnected {
+                didReportConnected = true
+                let taken = connectCompletion
+                connectCompletion = nil
+                return taken
+            }
+            return nil
         }
+        completion?(.success(()))
     }
 
     func peripheral(_: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         guard let error else { return }
-        if let handler = notifyByUuid.removeValue(forKey: characteristic.uuid) {
-            handler.onError(error)
+        let handler: NotifyHandler? = withLock {
+            notifyByUuid.removeValue(forKey: characteristic.uuid)
         }
+        handler?.onError(error)
     }
 
     func peripheral(_: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         if let error {
+            enum ErrorTarget {
+                case read((Result<Data, Error>) -> Void)
+                case notify(NotifyHandler)
+                case none
+            }
+            let target: ErrorTarget = withLock {
+                if var completions = readCompletionsByUuid[characteristic.uuid], !completions.isEmpty {
+                    let completion = completions.removeFirst()
+                    readCompletionsByUuid[characteristic.uuid] = completions.isEmpty ? nil : completions
+                    return .read(completion)
+                }
+                if let handler = notifyByUuid.removeValue(forKey: characteristic.uuid) {
+                    return .notify(handler)
+                }
+                return .none
+            }
+            switch target {
+            case let .read(completion):
+                completion(.failure(error))
+            case let .notify(handler):
+                handler.onError(error)
+            case .none:
+                break
+            }
+            return
+        }
+
+        let value = characteristic.value
+        enum ValueTarget {
+            case read((Result<Data, Error>) -> Void, Data)
+            case notify(NotifyHandler, Data)
+            case none
+        }
+        let target: ValueTarget = withLock {
             if var completions = readCompletionsByUuid[characteristic.uuid], !completions.isEmpty {
                 let completion = completions.removeFirst()
                 readCompletionsByUuid[characteristic.uuid] = completions.isEmpty ? nil : completions
-                completion(.failure(error))
-                return
+                return .read(completion, value ?? Data())
             }
-
-            if let handler = notifyByUuid.removeValue(forKey: characteristic.uuid) {
-                handler.onError(error)
+            if let value, let handler = notifyByUuid[characteristic.uuid] {
+                return .notify(handler, value)
             }
-            return
+            return .none
         }
-
-        guard let value = characteristic.value else { return }
-
-        if var completions = readCompletionsByUuid[characteristic.uuid], !completions.isEmpty {
-            let completion = completions.removeFirst()
-            readCompletionsByUuid[characteristic.uuid] = completions.isEmpty ? nil : completions
-            completion(.success(value))
-            return
-        }
-
-        if let handler = notifyByUuid[characteristic.uuid] {
-            handler.onData(value)
+        switch target {
+        case let .read(completion, data):
+            completion(.success(data))
+        case let .notify(handler, data):
+            handler.onData(data)
+        case .none:
+            break
         }
     }
 
     func peripheral(_: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard var completions = writeCompletionsByUuid[characteristic.uuid], !completions.isEmpty else {
-            return
+        let completion: ((Result<Void, Error>) -> Void)? = withLock {
+            guard var completions = writeCompletionsByUuid[characteristic.uuid], !completions.isEmpty else {
+                return nil
+            }
+            let taken = completions.removeFirst()
+            writeCompletionsByUuid[characteristic.uuid] = completions.isEmpty ? nil : completions
+            return taken
         }
-
-        let completion = completions.removeFirst()
-        writeCompletionsByUuid[characteristic.uuid] = completions.isEmpty ? nil : completions
+        guard let completion else { return }
 
         if let error {
             completion(.failure(error))
@@ -358,7 +494,10 @@ final class CoreBluetoothAidlabTransport: NSObject, AidlabTransport, CoreBluetoo
 
     func peripheral(_: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
         if error != nil { return }
-        rssi = RSSI
-        onRSSIRead?(RSSI)
+        let callback: (@Sendable (NSNumber) -> Void)? = withLock {
+            _rssi = RSSI
+            return _onRSSIRead
+        }
+        callback?(RSSI)
     }
 }

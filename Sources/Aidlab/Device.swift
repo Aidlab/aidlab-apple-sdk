@@ -92,8 +92,9 @@ public class Device: NSObject, @unchecked Sendable {
     static let syncProcessId: UInt8 = 7
     private static let collectProcessId: UInt8 = 8
     private static let frameConfirmationTimeout: TimeInterval = 3
+    var commandTimeout: TimeInterval = 6
     // MTU 23: eight queued 3000-byte records need 48.32 s at 40 ms/notification; allow queue drain.
-    private static let syncExitTimeout: TimeInterval = 90
+    var syncExitTimeout: TimeInterval = 90
     private static let legacyCommandReceived = Data("RECEIVED".utf8)
 
     public var name: String?
@@ -110,15 +111,16 @@ public class Device: NSObject, @unchecked Sendable {
     let transport: AidlabTransport
     var activeNotificationUUIDs: Set<CBUUID> = []
     var legacyCollectionNotificationUUIDs: Set<CBUUID> = []
-    private var didHandleDisconnect = false
-    private var didNotifyConnected = false
+    var didHandleDisconnect = false
+    var didNotifyConnected = false
+    var sessionGeneration: UInt64 = 0
     var pendingConnect: CheckedContinuation<Void, Error>?
     /// Reason for a disconnect that the SDK started; the transport reports it as an app disconnect.
-    private var resetReason: DisconnectReason?
+    var resetReason: DisconnectReason?
     let processCommandGate = ProcessCommandGate()
     private var pendingProcessCommand: PendingProcessCommand?
     private var pendingProcessTermination: PendingProcessTermination?
-    private var activeProcessPids: [UInt8: UInt16] = [:]
+    var activeProcessPids: [UInt8: UInt16] = [:]
     var legacyCommandConfirmation: FrameConfirmation?
     /// Backwards-compatible access to the underlying CoreBluetooth peripheral, if applicable.
     public var peripheral: CBPeripheral? {
@@ -161,6 +163,7 @@ public class Device: NSObject, @unchecked Sendable {
     }
 
     deinit {
+        Device.releaseAddress(address, ownerId: ObjectIdentifier(self))
         if let aidlabSDK {
             Device.release(aidlabSDK)
         }
@@ -178,6 +181,8 @@ public class Device: NSObject, @unchecked Sendable {
                     continuation.resume(throwing: refusal)
                     return
                 }
+                sessionGeneration &+= 1
+                let generation = sessionGeneration
                 pendingConnect = continuation
                 didNotifyConnected = false
                 deviceDelegate = delegate
@@ -189,6 +194,7 @@ public class Device: NSObject, @unchecked Sendable {
                 transport.onDisconnect = { [weak self] reason, error in
                     guard let self else { return }
                     onMainQueue {
+                        guard self.sessionGeneration == generation else { return }
                         if let error {
                             self.reportSetupError(AidlabError.wrapping(error))
                         }
@@ -199,9 +205,10 @@ public class Device: NSObject, @unchecked Sendable {
                 transport.connect { [weak self] result in
                     guard let self else { return }
                     onMainQueue {
+                        guard self.sessionGeneration == generation else { return }
                         switch result {
                         case .success:
-                            self.onTransportConnected()
+                            self.onTransportConnected(generation: generation)
                         case let .failure(error):
                             self.reportSetupError(AidlabError.wrapping(error))
                             self.handleDisconnected(reason: .unknownError)
@@ -229,6 +236,27 @@ public class Device: NSObject, @unchecked Sendable {
     @MainActor
     public func collect(dataTypes: [DataType], dataTypesToStore: [DataType],
                         events: [DeviceEventType] = []) async throws -> UInt16? {
+        await processCommandGate.lock()
+        do {
+            let pid = try await collectLocked(
+                dataTypes: dataTypes,
+                dataTypesToStore: dataTypesToStore,
+                events: events
+            )
+            await processCommandGate.unlock()
+            return pid
+        } catch {
+            await processCommandGate.unlock()
+            throw error
+        }
+    }
+
+    @MainActor
+    private func collectLocked(
+        dataTypes: [DataType],
+        dataTypesToStore: [DataType],
+        events: [DeviceEventType]
+    ) async throws -> UInt16? {
         guard let aidlabSDK else {
             throw AidlabError(message: "API misuse: Attempt to use the API without an established connection. Please ensure the device is connected using the connect() method before invoking this API.")
         }
@@ -259,8 +287,8 @@ public class Device: NSObject, @unchecked Sendable {
         AidlabSDK_collect_flags(&liveFlags, &syncFlags, &eventFlags, aidlabSDK)
         let previousEvents = AidlabSDK_set_events(requestedEvents, aidlabSDK)
         do {
-            return try await sendCollect(liveFlags: liveFlags, syncFlags: syncFlags, eventFlags: eventFlags,
-                                         firmware: firmwareSemantic)
+            return try await sendCollectLocked(liveFlags: liveFlags, syncFlags: syncFlags, eventFlags: eventFlags,
+                                               firmware: firmwareSemantic)
         } catch {
             // A disconnect destroys the core, and with it the events of the connection.
             if self.aidlabSDK == aidlabSDK {
@@ -270,10 +298,10 @@ public class Device: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Sends the collect masks in the format of the firmware.
+    /// Sends the collect masks in the format of the firmware; caller holds `processCommandGate`.
     @MainActor
-    private func sendCollect(liveFlags: UInt64, syncFlags: UInt64, eventFlags: UInt64,
-                             firmware firmwareSemantic: SemVersion) async throws -> UInt16? {
+    private func sendCollectLocked(liveFlags: UInt64, syncFlags: UInt64, eventFlags: UInt64,
+                                   firmware firmwareSemantic: SemVersion) async throws -> UInt16? {
         if !isLegacyFirmware() {
             // Check firmware version to determine collect format
             if let firmwareVersion3780 = SemVersion("3.7.80"), firmwareSemantic >= firmwareVersion3780 {
@@ -286,11 +314,13 @@ public class Device: NSObject, @unchecked Sendable {
                     collectCommand += String(format: " %08llX", eventFlags)
                 }
                 let activeCollectPid = sendsToServicePids() ? activePid(for: Device.collectProcessId) : nil
-                return try await sendProcessCommand(
+                return try await sendProcessCommandLocked(
                     commandBytes(collectCommand),
+                    timeoutSeconds: commandTimeout,
                     startedProcessId: Device.collectProcessId,
                     spawnedProcessId: hasCollectAutoSyncBug() ? Device.syncProcessId : nil,
-                    destinationPid: activeCollectPid ?? 0
+                    destinationPid: activeCollectPid ?? 0,
+                    raw: false
                 )
             } else {
                 // Build binary command for older firmware
@@ -310,15 +340,18 @@ public class Device: NSObject, @unchecked Sendable {
                 buffer.append(UInt8((syncFlags >> 0) & 0xFF))
 
                 let activeCollectPid = activePid(for: Device.collectProcessId)
-                return try await sendProcessCommand(
+                return try await sendProcessCommandLocked(
                     buffer,
+                    timeoutSeconds: commandTimeout,
                     startedProcessId: Device.collectProcessId,
-                    destinationPid: activeCollectPid ?? 0
+                    spawnedProcessId: nil,
+                    destinationPid: activeCollectPid ?? 0,
+                    raw: false
                 )
             }
 
         } else { /// Legacy
-            try await configureLegacyStorage(syncFlags)
+            try await configureLegacyStorageLocked(syncFlags)
             startLegacyCollection(liveFlags: liveFlags)
             return nil
         }
@@ -346,21 +379,48 @@ public class Device: NSObject, @unchecked Sendable {
     /// Service-PID commands allow 90 seconds for exit from send. Throws on timeout or disconnect.
     @MainActor
     public func stopSynchronization() async throws -> UInt16? {
-        if !hasProcesses() {
-            return try await sendProcessCommand(commandBytes("sync stop"))
+        await processCommandGate.lock()
+        do {
+            guard aidlabSDK != nil else {
+                throw AidlabError(message: "Device is not connected")
+            }
+            let pid: UInt16?
+            if !hasProcesses() {
+                pid = try await sendProcessCommandLocked(
+                    commandBytes("sync stop"),
+                    timeoutSeconds: commandTimeout,
+                    startedProcessId: nil,
+                    spawnedProcessId: nil,
+                    destinationPid: 0,
+                    raw: false
+                )
+            } else if let activePid = activePid(for: Device.syncProcessId) {
+                if sendsToServicePids() {
+                    pid = try await sendActiveProcessCommandLocked(commandBytes("sync stop"), pid: activePid)
+                } else {
+                    // Without a running sync the shell accepts the stop with PID 0, and no `exited` follows. Otherwise
+                    // the stop ends with the sync's `exited`: Aidlab 1 from 3.7.115 rejects `sync clear` until the sync
+                    // has exited.
+                    let stopped = try await sendProcessCommandLocked(
+                        commandBytes("sync stop"),
+                        timeoutSeconds: commandTimeout,
+                        startedProcessId: Device.syncProcessId,
+                        spawnedProcessId: nil,
+                        destinationPid: 0,
+                        raw: false,
+                        waitsForExit: true
+                    )
+                    pid = stopped == 0 ? nil : stopped
+                }
+            } else {
+                pid = nil
+            }
+            await processCommandGate.unlock()
+            return pid
+        } catch {
+            await processCommandGate.unlock()
+            throw error
         }
-        guard let activePid = activePid(for: Device.syncProcessId) else { return nil }
-        if sendsToServicePids() {
-            return try await sendActiveProcessCommand(commandBytes("sync stop"), pid: activePid)
-        }
-        // Without a running sync the shell accepts the stop with PID 0, and no `exited` follows. Otherwise the stop ends
-        // with the sync's `exited`: Aidlab 1 from 3.7.115 rejects `sync clear` until the sync has exited.
-        let stopped = try await sendProcessCommand(
-            commandBytes("sync stop"),
-            startedProcessId: Device.syncProcessId,
-            waitsForExit: true
-        )
-        return stopped == 0 ? nil : stopped
     }
 
     /// Clears data stored for synchronization. Returns the PID, or `nil` on firmware before 2.2.18.
@@ -373,18 +433,44 @@ public class Device: NSObject, @unchecked Sendable {
     /// before 3.6.0.
     @MainActor
     public func stopCollect() async throws -> UInt16? {
-        guard firmwareVersion != nil else {
-            throw AidlabError(message: "Firmware revision is unavailable")
+        await processCommandGate.lock()
+        do {
+            guard aidlabSDK != nil else {
+                throw AidlabError(message: "Device is not connected")
+            }
+            guard firmwareVersion != nil else {
+                throw AidlabError(message: "Firmware revision is unavailable")
+            }
+            let pid: UInt16?
+            if isLegacyFirmware() {
+                stopLegacyCollection()
+                pid = nil
+            } else if sendsToServicePids(), let collectPid = activePid(for: Device.collectProcessId) {
+                pid = try await sendProcessCommandLocked(
+                    commandBytes("collect off"),
+                    timeoutSeconds: commandTimeout,
+                    startedProcessId: Device.collectProcessId,
+                    spawnedProcessId: nil,
+                    destinationPid: collectPid,
+                    raw: false
+                )
+            } else {
+                // A reconnect forgets the PIDs while the device keeps collecting; the shell finds the process.
+                pid = try await sendProcessCommandLocked(
+                    commandBytes("collect off"),
+                    timeoutSeconds: commandTimeout,
+                    startedProcessId: Device.collectProcessId,
+                    spawnedProcessId: nil,
+                    destinationPid: 0,
+                    raw: false
+                )
+            }
+            await processCommandGate.unlock()
+            return pid
+        } catch {
+            await processCommandGate.unlock()
+            throw error
         }
-        if isLegacyFirmware() {
-            stopLegacyCollection()
-            return nil
-        }
-        guard sendsToServicePids(), let collectPid = activePid(for: Device.collectProcessId) else {
-            // A reconnect forgets the PIDs while the device keeps collecting; the shell finds the process.
-            return try await sendProcessCommand(commandBytes("collect off"), startedProcessId: Device.collectProcessId)
-        }
-        return try await sendProcessCommand(commandBytes("collect off"), destinationPid: collectPid)
     }
 
     /// Sets the device clock to a Unix timestamp in seconds; throws when the write fails.
@@ -437,126 +523,17 @@ public class Device: NSObject, @unchecked Sendable {
     /// Set while a core send runs; cleared when the core emits the frame.
     private var awaitsTrackedFrame = false
 
-    func startNotify(
-        uuid: CBUUID,
-        required: Bool,
-        onData: @escaping @Sendable (Data) -> Void
-    ) {
-        activeNotificationUUIDs.insert(uuid)
-        transport.startNotifications(
-            uuid,
-            onData: { data in onMainQueue { onData(data) } },
-            onError: { [weak self] error in
-                guard let self, required else { return }
-                onMainQueue {
-                    self.reportSetupError(AidlabError.wrapping(error))
-                    self.resetSession(.unknownError)
-                }
-            }
-        )
-    }
-
-    private func stopAllNotifications() {
-        for uuid in activeNotificationUUIDs {
-            transport.stopNotifications(uuid)
-        }
-        activeNotificationUUIDs.removeAll(keepingCapacity: false)
-        legacyCollectionNotificationUUIDs.removeAll(keepingCapacity: false)
-    }
-
-    func onTransportConnected() {
-        readConnectionMetadata { [weak self] in
-            self?.didConnect()
-        }
-    }
-
-    func handleDisconnected(reason: DisconnectReason) {
-        if didHandleDisconnect {
-            return
-        }
-        didHandleDisconnect = true
-        releaseAddress()
-        let wasConnected = didNotifyConnected
-        didNotifyConnected = false
-        completePendingProcessCommand(.failure(AidlabError(message: "Device disconnected")))
-        completePendingProcessTermination(.failure(AidlabError(message: "Device disconnected")))
-        legacyCommandConfirmation?.finish(.failure(AidlabError(message: "Device disconnected")))
-        activeProcessPids.removeAll()
-
-        let resolvedReason = resetReason ?? reason
-        resetReason = nil
-
-        stopAllNotifications()
-        resetBleQueue()
-
-        if let aidlabSDK {
-            Device.release(aidlabSDK)
-        }
-        aidlabSDK = nil
-
-        // Clear the session first so that a reconnect from didDisconnect keeps its delegate.
-        let delegate = deviceDelegate
-        deviceDelegate = nil
-        transport.onDisconnect = nil
-        pendingConnect?.resume(throwing: AidlabError(message: "Device disconnected before the connection completed"))
-        pendingConnect = nil
-        // A connection that never reached didConnect fails through connect().
-        guard wasConnected else { return }
-        delegate?.didDisconnect(self, reason: resolvedReason)
-    }
-
-    /// Detaches the core from its device and destroys it once the core call on the stack, if any, returns.
-    private static func release(_ sdk: UnsafeMutableRawPointer) {
-        AidlabSDK_set_error_callback(nil, nil, sdk)
-        AidlabSDK_set_context(nil, sdk)
-        nonisolated(unsafe) let core = sdk
-        DispatchQueue.main.async { AidlabSDK_destroy(core) }
-    }
-
-    private func readConnectionMetadata(completion: @escaping @Sendable () -> Void) {
-        @Sendable func readUtf8(_ uuid: CBUUID, completion: @escaping @Sendable (String?) -> Void) {
-            transport.readCharacteristic(uuid) { result in
-                let text = (try? result.get()).flatMap { String(bytes: $0, encoding: .utf8) }?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .replacingOccurrences(of: "\0", with: "")
-                let value = text?.isEmpty == false ? text : nil
-                onMainQueue { completion(value) }
-            }
-        }
-
-        readUtf8(DeviceInformationService.manufacturerNameStringCharacteristic) { [weak self] value in
-            guard let self else { return }
-            manufacturerName = value
-            readUtf8(DeviceInformationService.serialNumberStringCharacteristic) { [weak self] value in
-                guard let self else { return }
-                serialNumber = value
-                readUtf8(DeviceInformationService.firmwareRevisionStringCharacteristic) { [weak self] value in
-                    guard let self else { return }
-                    firmwareRevision = value
-                    readUtf8(DeviceInformationService.hardwareRevisionStringCharacteristic) { [weak self] value in
-                        guard let self else { return }
-                        hardwareRevision = value
-
-                        guard serialNumber != nil, firmwareRevision != nil, hardwareRevision != nil else {
-                            reportSetupError(AidlabError(message: "Failed to read device metadata"))
-                            resetSession(.unknownError)
-                            return
-                        }
-
-                        completion()
-                    }
-                }
-            }
-        }
-    }
-
     /// Serial number, firmware, and hardware version are ready
-    private func didConnect() {
+    func didConnect() {
+        let generation = sessionGeneration
         // The firmware needs the clock to timestamp and store sessions; before 2.2.2 it has no clock service.
         if hasClockService() {
             writeTime(UInt32(Date().timeIntervalSince1970)) { [weak self] result in
                 guard let self, case let .failure(error) = result else { return }
-                onMainQueue { self.deviceDelegate?.didReceiveError(self, error: AidlabError.wrapping(error)) }
+                onMainQueue {
+                    guard self.sessionGeneration == generation else { return }
+                    self.deviceDelegate?.didReceiveError(self, error: AidlabError.wrapping(error))
+                }
             }
         }
 
@@ -588,6 +565,21 @@ public class Device: NSObject, @unchecked Sendable {
                 self?.processBatteryPacket(data)
             }
         )
+
+        if usesV4Protocol() {
+            transport.readCharacteristic(BatteryLevelService.batteryLevelCharacteristic) { [weak self] result in
+                guard let self else { return }
+                onMainQueue {
+                    guard self.sessionGeneration == generation else { return }
+                    switch result {
+                    case let .success(data):
+                        self.processBatteryPacket(data)
+                    case let .failure(error):
+                        self.deviceDelegate?.didReceiveError(self, error: AidlabError.wrapping(error))
+                    }
+                }
+            }
+        }
 
         /// Users are notified about the connection after reading the firmware revision
         didNotifyConnected = true
@@ -759,7 +751,7 @@ public class Device: NSObject, @unchecked Sendable {
     }
 
     /// Ends a session that the SDK cannot continue, so that didDisconnect reports why.
-    private func resetSession(_ reason: DisconnectReason) {
+    func resetSession(_ reason: DisconnectReason) {
         resetReason = reason
         transport.disconnect()
     }
@@ -776,7 +768,7 @@ public class Device: NSObject, @unchecked Sendable {
         failFrameTransmission(AidlabError(code: .transport, message: "BLE frame confirmation timed out"), reason: .timeout)
     }
 
-    private struct SystemProcessResult {
+    struct SystemProcessResult {
         let status: UInt8
         let pid: UInt16
         let processId: UInt8?
@@ -796,7 +788,7 @@ public class Device: NSObject, @unchecked Sendable {
         }
     }
 
-    private final class PendingProcessCommand: @unchecked Sendable {
+    final class PendingProcessCommand: @unchecked Sendable {
         let continuation: CheckedContinuation<SystemProcessResult?, Error>
         let startedProcessId: UInt8?
         let spawnedProcessId: UInt8?
@@ -834,7 +826,7 @@ public class Device: NSObject, @unchecked Sendable {
         }
     }
 
-    private final class PendingProcessTermination: @unchecked Sendable {
+    final class PendingProcessTermination: @unchecked Sendable {
         let pid: UInt16
         let continuation: CheckedContinuation<SystemProcessResult, Error>
 
@@ -847,7 +839,7 @@ public class Device: NSObject, @unchecked Sendable {
     @MainActor
     func sendProcessCommand(
         _ payload: [UInt8],
-        timeoutSeconds: TimeInterval = 6,
+        timeoutSeconds: TimeInterval? = nil,
         startedProcessId: UInt8? = nil,
         spawnedProcessId: UInt8? = nil,
         destinationPid: UInt16 = 0,
@@ -858,7 +850,7 @@ public class Device: NSObject, @unchecked Sendable {
         do {
             let pid = try await sendProcessCommandLocked(
                 payload,
-                timeoutSeconds: timeoutSeconds,
+                timeoutSeconds: timeoutSeconds ?? commandTimeout,
                 startedProcessId: startedProcessId,
                 spawnedProcessId: spawnedProcessId,
                 destinationPid: destinationPid,
@@ -967,63 +959,54 @@ public class Device: NSObject, @unchecked Sendable {
     }
 
     @MainActor
-    private func sendActiveProcessCommand(
+    private func sendActiveProcessCommandLocked(
         _ payload: [UInt8],
         pid: UInt16
     ) async throws -> UInt16? {
-        await processCommandGate.lock()
-        let rejectionError: AidlabError
-        do {
-            guard let aidlabSDK else {
-                throw AidlabError(message: "Device is not connected")
-            }
-            guard let frameConfirmation = beginFrameConfirmation() else {
-                throw AidlabError(message: "Previous BLE frame is not confirmed")
-            }
-            let result: SystemProcessResult = try await withCheckedThrowingContinuation { continuation in
-                let waiter = PendingProcessTermination(pid: pid, continuation: continuation)
-
-                if pendingProcessTermination != nil {
-                    let error = AidlabError(message: "Another process exit is pending")
-                    completeFrameConfirmation(error: error)
-                    continuation.resume(throwing: error)
-                    return
-                }
-                pendingProcessTermination = waiter
-
-                var bytes = payload
-                guard emitTrackedFrame({
-                    AidlabSDK_send_process_command(&bytes, Int32(bytes.count), Int32(pid), aidlabSDK)
-                }) else {
-                    let error = AidlabError(message: "SDK rejected the BLE frame")
-                    completeFrameConfirmation(error: error)
-                    completePendingProcessTermination(.failure(error), waiter: waiter)
-                    return
-                }
-
-                // Service-PID commands have no shell accepted response; start the exit budget at send.
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.syncExitTimeout) { [weak self, weak waiter] in
-                    guard let self, let waiter else { return }
-                    completePendingProcessTermination(
-                        .failure(AidlabError(message: "Timed out waiting for process exit")),
-                        waiter: waiter
-                    )
-                }
-            }
-            try await frameConfirmation.wait()
-            await processCommandGate.unlock()
-            if result.status == Device.systemExited {
-                return pid
-            }
-            rejectionError = rejection(payload, result)
-        } catch {
-            await processCommandGate.unlock()
-            throw error
+        guard let aidlabSDK else {
+            throw AidlabError(message: "Device is not connected")
         }
-        throw rejectionError
+        guard let frameConfirmation = beginFrameConfirmation() else {
+            throw AidlabError(message: "Previous BLE frame is not confirmed")
+        }
+        let result: SystemProcessResult = try await withCheckedThrowingContinuation { continuation in
+            let waiter = PendingProcessTermination(pid: pid, continuation: continuation)
+
+            if pendingProcessTermination != nil {
+                let error = AidlabError(message: "Another process exit is pending")
+                completeFrameConfirmation(error: error)
+                continuation.resume(throwing: error)
+                return
+            }
+            pendingProcessTermination = waiter
+
+            var bytes = payload
+            guard emitTrackedFrame({
+                AidlabSDK_send_process_command(&bytes, Int32(bytes.count), Int32(pid), aidlabSDK)
+            }) else {
+                let error = AidlabError(message: "SDK rejected the BLE frame")
+                completeFrameConfirmation(error: error)
+                completePendingProcessTermination(.failure(error), waiter: waiter)
+                return
+            }
+
+            // Service-PID commands have no shell accepted response; start the exit budget at send.
+            DispatchQueue.main.asyncAfter(deadline: .now() + syncExitTimeout) { [weak self, weak waiter] in
+                guard let self, let waiter else { return }
+                completePendingProcessTermination(
+                    .failure(AidlabError(message: "Timed out waiting for process exit")),
+                    waiter: waiter
+                )
+            }
+        }
+        try await frameConfirmation.wait()
+        if result.status == Device.systemExited {
+            return pid
+        }
+        throw rejection(payload, result)
     }
 
-    private func completePendingProcessCommand(
+    func completePendingProcessCommand(
         _ result: Result<SystemProcessResult?, Error>,
         waiter expectedWaiter: PendingProcessCommand? = nil
     ) {
@@ -1039,7 +1022,7 @@ public class Device: NSObject, @unchecked Sendable {
         }
     }
 
-    private func completePendingProcessTermination(
+    func completePendingProcessTermination(
         _ result: Result<SystemProcessResult, Error>,
         waiter expectedWaiter: PendingProcessTermination? = nil
     ) {
@@ -1069,7 +1052,7 @@ public class Device: NSObject, @unchecked Sendable {
                     if result.accepted, result.pid != 0, waiter.waitsForExit {
                         // The command stays pending until this PID exits, which can follow in the same notification.
                         waiter.exitPid = result.pid
-                        DispatchQueue.main.asyncAfter(deadline: .now() + Self.syncExitTimeout) { [weak self, weak waiter] in
+                        DispatchQueue.main.asyncAfter(deadline: .now() + syncExitTimeout) { [weak self, weak waiter] in
                             guard let self, let waiter else { return }
                             completePendingProcessCommand(
                                 .failure(AidlabError(message: "Timed out waiting for process exit")),
@@ -1164,6 +1147,7 @@ public class Device: NSObject, @unchecked Sendable {
         guard readyForNextChunk else { return }
         guard !chunkQueue.isEmpty else { return }
 
+        let generation = sessionGeneration
         let chunk = chunkQueue.removeFirst()
         readyForNextChunk = false
         transport.writeCharacteristic(
@@ -1174,6 +1158,7 @@ public class Device: NSObject, @unchecked Sendable {
             guard let self else { return }
             let completesFrame = chunk.completesFrame
             onMainQueue {
+                guard self.sessionGeneration == generation else { return }
                 switch result {
                 case .success:
                     self.handleCommandWriteResult(error: nil, completesFrame: completesFrame)
@@ -1446,7 +1431,11 @@ public class Device: NSObject, @unchecked Sendable {
         self_.deviceDelegate?.didReceiveError(self_, error: error)
         if error.code == .protocol {
             // The session is unreliable; reset it once the core call that reported the error returns.
-            DispatchQueue.main.async { self_.resetSession(.unknownError) }
+            let generation = self_.sessionGeneration
+            DispatchQueue.main.async {
+                guard self_.sessionGeneration == generation else { return }
+                self_.resetSession(.unknownError)
+            }
         }
     }
 

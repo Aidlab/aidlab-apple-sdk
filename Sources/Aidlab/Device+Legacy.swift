@@ -14,7 +14,7 @@ extension Device {
     /// Firmware 2.2.6-3.5.x stores the signals whose flags `sync enable` sets. Earlier firmware stores every
     /// signal (2.2.2-2.2.4) or asks for each flag interactively (2.2.5).
     @MainActor
-    func configureLegacyStorage(_ syncFlags: UInt64) async throws {
+    func configureLegacyStorageLocked(_ syncFlags: UInt64) async throws {
         guard let current = firmwareVersion, let firstFlagFirmware = SemVersion("2.2.6"), current >= firstFlagFirmware else {
             return
         }
@@ -36,21 +36,7 @@ extension Device {
         }
         for signal in signals {
             let action = requested.isDisjoint(with: signal.dataTypes) ? "disable" : "enable"
-            try await sendConfirmedLegacyCommand("sync \(action) \(signal.token)")
-        }
-    }
-
-    /// Sends a legacy command and waits for the firmware to answer RECEIVED. The command holds the queue until then,
-    /// so a concurrent command cannot take its confirmation.
-    @MainActor
-    private func sendConfirmedLegacyCommand(_ command: String, timeoutSeconds: TimeInterval = 6) async throws {
-        await processCommandGate.lock()
-        do {
-            try await sendConfirmedLegacyCommandLocked(command, timeoutSeconds: timeoutSeconds)
-            await processCommandGate.unlock()
-        } catch {
-            await processCommandGate.unlock()
-            throw error
+            try await sendConfirmedLegacyCommandLocked("sync \(action) \(signal.token)", timeoutSeconds: commandTimeout)
         }
     }
 

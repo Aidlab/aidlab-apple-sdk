@@ -113,8 +113,8 @@ public struct EcgEvent: DeviceEvent {
     public let endTimestamp: UInt64?
     public let confidence: Float?
     public let isPast: Bool
-    /// WFDB `anntyp`: beats 1 normal (N), 5 premature ventricular contraction (V) or 13 unclassifiable (Q); 28 rhythm
-    /// or 14 noise.
+    /// WFDB `anntyp`: beats 1 normal (N), 5 premature ventricular contraction (V), 9 supraventricular premature beat (S),
+    /// 13 unclassifiable (Q), 16 isolated artifact (`|`); 28 rhythm or 14 noise.
     public let anntyp: Int
     /// WFDB `subtyp`, 0 when none; for noise, the high four bits mark unreadable signals and the low four bits noisy
     /// ones.
@@ -150,8 +150,9 @@ public enum EcgRhythm: Sendable {
     case unknown
 }
 
-/// A period of a night analyzed by the device, reported once the night closes. A night is its periods: sleep onset is
-/// the start of its first period and the final wake is the end of its last.
+/// A period of a night analyzed by the device. Periods are reported during the night once the night is sure:
+/// a stage period about 12 minutes after its end, and an awake period once sleep returns. A night is its periods:
+/// sleep onset is the start of its first period and the final wake is the end of its last.
 public struct SleepEvent: DeviceEvent {
     public let timestamp: UInt64
     public let endTimestamp: UInt64?

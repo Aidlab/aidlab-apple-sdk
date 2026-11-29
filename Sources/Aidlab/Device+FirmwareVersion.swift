@@ -6,7 +6,7 @@
 import Foundation
 
 extension Device {
-    /// Firmware revision as a semantic version, without a build suffix such as `-rc1`.
+    /// Firmware revision parsed as `major.minor.patch` (the C core requires semantic `X.Y.Z`).
     var firmwareVersion: SemVersion? {
         guard let firmwareRevision else { return nil }
         let sanitized = firmwareRevision.split(separator: "-").first.map(String.init) ?? firmwareRevision

@@ -86,8 +86,10 @@ private final class TranscriptTransport: AidlabTransport, @unchecked Sendable {
     }
 
     func readCharacteristic(_ uuid: CBUUID, completion: @escaping (Result<Data, Error>) -> Void) {
-        let value = uuid.uuidString.uppercased() == "2A26" ? firmware : "Aidlab"
-        DispatchQueue.main.async { completion(.success(Data(value.utf8))) }
+        let data = uuid.uuidString.uppercased() == "2A19"
+            ? Data([80])
+            : Data((uuid.uuidString.uppercased() == "2A26" ? firmware : "Aidlab").utf8)
+        DispatchQueue.main.async { completion(.success(data)) }
     }
 
     func writeCharacteristic(_ uuid: CBUUID, data: Data, withResponse: Bool, completion: @escaping (Result<Void, Error>) -> Void) {
@@ -291,25 +293,29 @@ final class DeviceSyncTranscriptTests: XCTestCase {
         XCTAssertEqual(delegate.syncStates, [.start, .end])
     }
 
-    func testStopAllowsExitTenSecondsAfterAcceptance() async throws {
+    func testStopWaitsForExitPastTheCommandTimeoutAfterAcceptance() async throws {
         let session = try await startSync(firmware: "3.7.115", pid: 4)
+        session.device.commandTimeout = 0.2
+        session.device.syncExitTimeout = 0.6
         let stop = Task { try await session.device.stopSynchronization() }
         await waitUntil { session.transport.commandText.contains("sync stop") }
         session.transport.send(lifecycle(accepted, 4, syncProcess))
 
-        try await Task.sleep(nanoseconds: 10_000_000_000)
+        try await Task.sleep(nanoseconds: 350_000_000)
         session.transport.send(lifecycle(exited, 4, syncProcess))
 
         let stoppedPid = try await stop.value
         XCTAssertEqual(stoppedPid, 4)
     }
 
-    func testServicePidStopAllowsExitTenSecondsAfterSend() async throws {
+    func testServicePidStopWaitsForExitPastTheCommandTimeoutAfterSend() async throws {
         let session = try await startSync(firmware: "3.7.110", pid: 4)
+        session.device.commandTimeout = 0.2
+        session.device.syncExitTimeout = 0.6
         let stop = Task { try await session.device.stopSynchronization() }
         await waitUntil { session.transport.commandText.contains("sync stop") }
         // This firmware routes the stop directly to the sync PID, without a shell accepted response.
-        try await Task.sleep(nanoseconds: 10_000_000_000)
+        try await Task.sleep(nanoseconds: 350_000_000)
         session.transport.send(lifecycle(exited, 4, syncProcess))
 
         let stoppedPid = try await stop.value
@@ -318,9 +324,11 @@ final class DeviceSyncTranscriptTests: XCTestCase {
 
     func testMissingExitTimesOutFromAcceptanceAndReleasesCommandGate() async throws {
         let session = try await startSync(firmware: "4.1.0", pid: 21)
+        session.device.commandTimeout = 1
+        session.device.syncExitTimeout = 1.5
         let stop = Task { try await session.device.stopSynchronization() }
         await waitUntil { session.transport.commandText.contains("sync stop") }
-        try await Task.sleep(nanoseconds: 2_000_000_000)
+        try await Task.sleep(nanoseconds: 250_000_000)
         let acceptedAt = Date()
         session.transport.send(lifecycle(accepted, 21, syncProcess))
 
@@ -329,7 +337,7 @@ final class DeviceSyncTranscriptTests: XCTestCase {
             XCTFail("A missing exited must time out")
         } catch let error as AidlabError {
             XCTAssertEqual(error.message, "Timed out waiting for process exit")
-            XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(acceptedAt), 89.5)
+            XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(acceptedAt), 1.4)
         }
 
         let clear = Task { try await session.device.clearSynchronization() }
@@ -337,6 +345,12 @@ final class DeviceSyncTranscriptTests: XCTestCase {
         session.transport.send(lifecycle(accepted, 22, syncProcess))
         let clearedPid = try await clear.value
         XCTAssertEqual(clearedPid, 22)
+    }
+
+    func testCommandAndSyncExitTimeoutsDefaultToTheContractValues() {
+        let device = Device(transport: TranscriptTransport(firmware: "4.1.0"))
+        XCTAssertEqual(device.commandTimeout, 6)
+        XCTAssertEqual(device.syncExitTimeout, 90)
     }
 
     // -- Helpers --------------------------------------------------------------

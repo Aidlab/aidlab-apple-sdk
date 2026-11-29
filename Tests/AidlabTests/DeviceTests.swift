@@ -68,8 +68,10 @@ private final class MockTransport: AidlabTransport, @unchecked Sendable {
 
     func readCharacteristic(_ uuid: CBUUID, completion: @escaping (Result<Data, Error>) -> Void) {
         let values = ["2A29": "Aidlab", "2A25": "SN1", "2A26": firmware, "2A27": "2.0.0"]
-        let value = values[uuid.uuidString.uppercased()] ?? ""
-        DispatchQueue.main.async { completion(.success(Data(value.utf8))) }
+        let data = uuid.uuidString.uppercased() == "2A19"
+            ? Data([80])
+            : Data((values[uuid.uuidString.uppercased()] ?? "").utf8)
+        DispatchQueue.main.async { completion(.success(data)) }
     }
 
     func writeCharacteristic(_ uuid: CBUUID, data: Data, withResponse: Bool, completion: @escaping (Result<Void, Error>) -> Void) {

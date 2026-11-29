@@ -107,12 +107,12 @@ typedef enum {
     eventTypeExercise = 3,
     /// The wearer was doing an activity. `code` is the ActivityType.
     eventTypeActivity = 4,
-    /// One WFDB annotation of the device's ECG analysis. `code` is the WFDB `anntyp`. A beat is a moment at its R peak:
-    /// 1 normal (N), 5 premature ventricular contraction (V), 9 supraventricular premature beat (S) or 13
-    /// unclassifiable (Q), with the probability of that class as `confidence`. A rhythm or noise change is a period,
-    /// reported once it ends: 28 (rhythm) with `aux` "(AFIB" (atrial fibrillation) or "(SBR" (sinus bradycardia), or 14
-    /// (noise), whose `subtyp` marks unreadable signals in its high four bits and noisy ones in its low four bits; the
-    /// period ends at the return to "(N" or to `subtyp` 0.
+    /// One WFDB annotation of the device's ECG analysis. `code` is the WFDB `anntyp`. A beat or isolated artifact is
+    /// a moment at its R peak: 1 normal (N), 5 premature ventricular contraction (V), 9 supraventricular premature
+    /// beat (S), 13 unclassifiable (Q), or 16 isolated artifact (`|`), with the probability of that class as
+    /// `confidence`. A rhythm or noise change is a period, reported once it ends: 28 (rhythm) with `aux` "(AFIB"
+    /// (atrial fibrillation) or "(SBR" (sinus bradycardia), or 14 (noise), whose `subtyp` marks unreadable signals in
+    /// its high four bits and noisy ones in its low four bits; the period ends at the return to "(N" or to `subtyp` 0.
     eventTypeEcg = 5,
     /// A period of a night analyzed by the device. `code` is its stage: 2 awake, 3 light, 4 deep or 5 REM; 1 is
     /// reserved for sleep without a stage. A night is its periods: sleep onset is the start of its first period and the
