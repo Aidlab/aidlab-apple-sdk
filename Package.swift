@@ -1,5 +1,3 @@
-import class Foundation.ProcessInfo
-
 // swift-tools-version: 6.1
 import PackageDescription
 
@@ -13,25 +11,25 @@ let package = Package(
     ],
     products: [
         .library(
-            name: "Aidlab",
-            targets: ["Aidlab"]
+            name: "AidlabSDK",
+            targets: ["AidlabSDK"]
         )
     ],
     targets: [
         .binaryTarget(
-            name: "AidlabSDK",
-            path: "AidlabSDK.xcframework"
+            name: "AidlabCore",
+            path: "AidlabCore.xcframework"
         ),
         .target(
-            name: "Aidlab",
-            dependencies: ["AidlabSDK"],
+            name: "AidlabSDK",
+            dependencies: ["AidlabCore"],
             linkerSettings: [
                 .linkedLibrary("c++")
             ]
         ),
         .testTarget(
             name: "AidlabTests",
-            dependencies: ["Aidlab"],
+            dependencies: ["AidlabSDK"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]

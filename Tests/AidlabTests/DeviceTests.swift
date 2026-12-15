@@ -2,8 +2,8 @@
 //  Copyright © 2026 Aidlab. All rights reserved.
 //
 
-@testable import Aidlab
-import struct AidlabSDK.AidlabEvent
+import struct AidlabCore.AidlabEvent
+@testable import AidlabSDK
 import CoreBluetooth
 import XCTest
 
@@ -67,7 +67,7 @@ private final class MockTransport: AidlabTransport, @unchecked Sendable {
     }
 
     func readCharacteristic(_ uuid: CBUUID, completion: @escaping (Result<Data, Error>) -> Void) {
-        let values = ["2A29": "Aidlab", "2A25": "SN1", "2A26": firmware, "2A27": "2.0.0"]
+        let values = ["2A25": "SN1", "2A26": firmware, "2A27": "2.0.0"]
         let data = uuid.uuidString.uppercased() == "2A19"
             ? Data([80])
             : Data((values[uuid.uuidString.uppercased()] ?? "").utf8)
@@ -160,98 +160,92 @@ private final class MockTransport: AidlabTransport, @unchecked Sendable {
     }
 }
 
-private final class RecordingDelegate: DeviceDelegate, @unchecked Sendable {
+private final class RecordingDelegate: AidlabDelegate, @unchecked Sendable {
     var connects = 0
     var disconnects: [DisconnectReason] = []
     var errors: [AidlabError] = []
     var exits: [(pid: UInt16, status: Int?)] = []
-    var syncStates: [SyncState] = []
+    var syncStates: [AidlabSynchronization.Update] = []
     var onSyncState: (() -> Void)?
-    var onConnect: ((Device) -> Void)?
-    var onDisconnect: ((Device) -> Void)?
-    var onPayload: ((Device) -> Void)?
+    var onConnect: ((Aidlab) -> Void)?
+    var onDisconnect: ((Aidlab) -> Void)?
+    var onPayload: ((Aidlab) -> Void)?
     var payloads: [(pid: UInt16, payload: Data, options: UInt64)] = []
     /// Data callbacks in arrival order, each with its first value.
-    var dataCalls: [(method: String, value: String)] = []
-    var events: [any DeviceEvent] = []
+    var dataCalls: [(method: String, value: String, acquisition: Acquisition)] = []
+    var events: [(startMs: UInt64, endMs: UInt64?, isPast: Bool, details: any DeviceEvent)] = []
 
-    private func record(_ value: Any, method: String = #function) {
-        dataCalls.append((String(method.prefix { $0 != "(" }), "\(value)"))
+    private func record(_ sample: some Reading, _ value: Any, method: String = #function) {
+        dataCalls.append((String(method.prefix { $0 != "(" }), "\(value)", sample.acquisition))
     }
 
-    func didConnect(_ device: Device) {
+    func didConnect(_ aidlab: Aidlab) {
         connects += 1
-        onConnect?(device)
+        onConnect?(aidlab)
     }
 
-    func didDisconnect(_ device: Device, reason: DisconnectReason) {
+    func didDisconnect(_ aidlab: Aidlab, reason: DisconnectReason) {
         disconnects.append(reason)
-        onDisconnect?(device)
+        onDisconnect?(aidlab)
     }
 
-    func didReceiveError(_: Device, error: AidlabError) {
+    func didReceiveError(_: Aidlab, error: AidlabError) {
         errors.append(error)
     }
 
-    func didReceiveProcessOutput(_ device: Device, pid: UInt16, payload: Data, options: UInt64) {
+    func didReceiveProcessOutput(_ aidlab: Aidlab, pid: UInt16, payload: Data, options: UInt64) {
         payloads.append((pid, payload, options))
-        onPayload?(device)
+        onPayload?(aidlab)
     }
 
-    func processDidExit(_: Device, pid: UInt16, exitStatus: Int?) {
+    func processDidExit(_: Aidlab, pid: UInt16, exitStatus: Int?) {
         exits.append((pid, exitStatus))
     }
 
-    func didReceiveECG(_: Device, timestamp _: UInt64, value: Float) { record(value) }
-    func didReceiveRespiration(_: Device, timestamp _: UInt64, value: Float) { record(value) }
-    func didReceiveBatteryLevel(_: Device, stateOfCharge _: UInt8) {}
-    func didReceiveSteps(_: Device, timestamp _: UInt64, value: UInt64) { record(value) }
-    func didReceiveSkinTemperature(_: Device, timestamp _: UInt64, value: Float) { record(value) }
-    func didReceiveAccelerometer(_: Device, timestamp _: UInt64, ax: Float, ay _: Float, az _: Float) { record(ax) }
-    func didReceiveGyroscope(_: Device, timestamp _: UInt64, gx: Float, gy _: Float, gz _: Float) { record(gx) }
-    func didReceiveMagnetometer(_: Device, timestamp _: UInt64, mx: Float, my _: Float, mz _: Float) { record(mx) }
-    func didReceiveQuaternion(_: Device, timestamp _: UInt64, qw: Float, qx _: Float, qy _: Float, qz _: Float) { record(qw) }
-    func didReceiveOrientation(_: Device, timestamp _: UInt64, roll: Float, pitch _: Float, yaw _: Float) { record(roll) }
-    func didReceiveEDA(_: Device, timestamp _: UInt64, conductance: Float) { record(conductance) }
-    func didReceiveGPS(_: Device, timestamp _: UInt64, latitude: Double, longitude _: Double, altitude _: Double, speed _: Float, heading _: Float, hdop _: Float) { record(latitude) }
-    func didReceiveBodyPosition(_: Device, timestamp _: UInt64, bodyPosition: BodyPosition) { record(bodyPosition) }
-    func didReceiveHeartRate(_: Device, timestamp _: UInt64, heartRate: Int32) { record(heartRate) }
-    func didReceiveRr(_: Device, timestamp _: UInt64, rr: Int32) { record(rr) }
-    func didReceiveRespirationRate(_: Device, timestamp _: UInt64, value: UInt32) { record(value) }
-    func didReceiveSoundVolume(_: Device, timestamp _: UInt64, soundVolume: UInt16) { record(soundVolume) }
-    func didUpdateRSSI(_: Device, rssi _: Int32) {}
-    func didReceiveEvent(_: Device, event: any DeviceEvent) { events.append(event) }
-    func didReceiveSignalQuality(_: Device, timestamp _: UInt64, value: UInt8) { record(value) }
-    func syncStateDidChange(_: Device, state: SyncState) {
-        syncStates.append(state)
+    func didReceiveECG(_ sample: ECGSample) { record(sample, sample.volts) }
+    func didReceiveRespiration(_ sample: Respiration) { record(sample, sample.ohms) }
+    func didReceiveSkinTemperature(_ sample: SkinTemperature) { record(sample, sample.celsius) }
+    func didReceiveAcceleration(_ sample: Acceleration) { record(sample, sample.xG) }
+    func didReceiveGyroscope(_ sample: Gyroscope) { record(sample, sample.xDps) }
+    func didReceiveMagnetometer(_ sample: Magnetometer) { record(sample, sample.xMicrotesla) }
+    func didReceiveQuaternion(_ sample: Quaternion) { record(sample, sample.w) }
+    func didReceiveOrientation(_ sample: Orientation) { record(sample, sample.rollDegrees) }
+    func didReceiveEDA(_ sample: EDA) { record(sample, sample.microsiemens) }
+    func didReceiveGPS(_ sample: GPSFix) { record(sample, sample.latitudeDegrees) }
+    func didReceiveBodyPosition(_ sample: BodyPositionSample) { record(sample, sample.position) }
+    func didReceiveHeartRate(_ sample: HeartRate) { record(sample, sample.bpm) }
+    func didReceiveRRInterval(_ sample: RRInterval) { record(sample, sample.milliseconds) }
+    func didReceiveRespirationRate(_ sample: RespirationRate) { record(sample, sample.breathsPerMinute) }
+    func didReceiveSoundVolume(_ sample: SoundVolume) { record(sample, sample.raw) }
+    func didReceiveSteps(_ sample: Steps) { record(sample, sample.count) }
+    func didReceiveSignalQuality(_ sample: SignalQuality) { record(sample, sample.raw) }
+    func didReceivePressure(_ sample: NasalPressure) { record(sample, sample.raw) }
+
+    private func recordEvent<T: DeviceEvent>(_ period: Period<T>) {
+        events.append((period.startMs, period.endMs, period.acquisition == .sync, period.details))
+    }
+
+    func didReceiveWearState(_ event: Period<WearStateEvent>) { recordEvent(event) }
+    func didReceivePressureWearState(_ event: Period<PressureWearStateEvent>) { recordEvent(event) }
+    func didReceiveUser(_ event: Period<UserEvent>) { recordEvent(event) }
+    func didReceiveExercise(_ event: Period<ExerciseEvent>) { recordEvent(event) }
+    func didReceiveActivity(_ event: Period<ActivityEvent>) { recordEvent(event) }
+    func didReceiveSleep(_ event: Period<SleepEvent>) { recordEvent(event) }
+    func didReceiveECGEvent(_ event: Period<ECGEvent>) { recordEvent(event) }
+
+    func synchronizationDidUpdate(_: Aidlab, update: AidlabSynchronization.Update) {
+        if case .progress = update { return }
+        syncStates.append(update)
         onSyncState?()
     }
-    func didReceivePastECG(_: Device, timestamp _: UInt64, value: Float) { record(value) }
-    func didReceivePastRespiration(_: Device, timestamp _: UInt64, value: Float) { record(value) }
-    func didReceivePastSkinTemperature(_: Device, timestamp _: UInt64, value: Float) { record(value) }
-    func didReceivePastHeartRate(_: Device, timestamp _: UInt64, heartRate: Int32) { record(heartRate) }
-    func didReceivePastRr(_: Device, timestamp _: UInt64, rr: Int32) { record(rr) }
-    func didReceiveUnsynchronizedSize(_: Device, unsynchronizedSize _: UInt32, syncBytesPerSecond _: Float) {}
-    func didReceivePastRespirationRate(_: Device, timestamp _: UInt64, value: UInt32) { record(value) }
-    func didReceivePastSteps(_: Device, timestamp _: UInt64, value: UInt64) { record(value) }
-    func didReceivePastSoundVolume(_: Device, timestamp _: UInt64, soundVolume: UInt16) { record(soundVolume) }
-    func didReceivePastAccelerometer(_: Device, timestamp _: UInt64, ax: Float, ay _: Float, az _: Float) { record(ax) }
-    func didReceivePastGyroscope(_: Device, timestamp _: UInt64, gx: Float, gy _: Float, gz _: Float) { record(gx) }
-    func didReceivePastMagnetometer(_: Device, timestamp _: UInt64, mx: Float, my _: Float, mz _: Float) { record(mx) }
-    func didReceivePastQuaternion(_: Device, timestamp _: UInt64, qw: Float, qx _: Float, qy _: Float, qz _: Float) { record(qw) }
-    func didReceivePastOrientation(_: Device, timestamp _: UInt64, roll: Float, pitch _: Float, yaw _: Float) { record(roll) }
-    func didReceivePastEDA(_: Device, timestamp _: UInt64, conductance: Float) { record(conductance) }
-    func didReceivePastGPS(_: Device, timestamp _: UInt64, latitude: Double, longitude _: Double, altitude _: Double, speed _: Float, heading _: Float, hdop _: Float) { record(latitude) }
-    func didReceivePastBodyPosition(_: Device, timestamp _: UInt64, bodyPosition: BodyPosition) { record(bodyPosition) }
-    func didReceivePastPressure(_: Device, timestamp _: UInt64, value: Int32) { record(value) }
-    func didReceivePastSignalQuality(_: Device, timestamp _: UInt64, value: UInt8) { record(value) }
-    func didReceivePressure(_: Device, timestamp _: UInt64, value: Int32) { record(value) }
 }
 
 private struct Session {
     let transport: MockTransport
     let delegate: RecordingDelegate
-    let device: Device
+    let aidlab: Aidlab
+    /// The link below the capability checks of `Aidlab`; its commands return their PIDs.
+    var device: Device { aidlab.device }
 }
 
 /// Answers every V4 frame that requests it with an ACK, and shell commands with a lifecycle.
@@ -268,17 +262,46 @@ private func acknowledgeCommands(_ transport: MockTransport, pid: UInt8, process
 
 /// Converts a core event of an `EventType` value that starts at 1700000000000.
 private func decodedEvent(_ type: UInt32, code: Int32, end: UInt64 = 0, confidence: Float = -1, modelVersion: UInt32 = 0,
-                          aux: String? = nil, subtyp: Int8 = 0, past: Bool = false) -> (any DeviceEvent)? {
+                          aux: String? = nil, subtyp: Int8 = 0) -> (any DeviceEvent)? {
     func decode(_ aux: UnsafePointer<CChar>?) -> (any DeviceEvent)? {
         makeDeviceEvent(AidlabEvent(type: type, code: code, timestamp: 1_700_000_000_000, endTimestamp: end,
-                                    confidence: confidence, modelVersion: modelVersion, aux: aux, subtyp: subtyp),
-                        past: past)
+                                    confidence: confidence, modelVersion: modelVersion, aux: aux, subtyp: subtyp))
     }
     return aux.map { $0.withCString(decode) } ?? decode(nil)
 }
 
 @MainActor
 final class DeviceTests: XCTestCase {
+    func testSharedCapabilities() async throws {
+        let path = ProcessInfo.processInfo.environment["AIDLAB_CAPABILITIES"]
+        let local = URL(fileURLWithPath: "../../../../tests/fixtures/capabilities.txt",
+                        relativeTo: URL(fileURLWithPath: #filePath)).standardizedFileURL
+        let url = path.map { URL(fileURLWithPath: $0) } ?? local
+        if path == nil, !FileManager.default.fileExists(atPath: url.path) {
+            throw XCTSkip("Set AIDLAB_CAPABILITIES to check the cross-platform capability rules.")
+        }
+        let rows = try String(contentsOf: url, encoding: .utf8).split(whereSeparator: \.isNewline)
+            .map { $0.split(whereSeparator: \.isWhitespace).map(String.init) }
+            .filter { !$0.isEmpty && !$0[0].hasPrefix("#") }
+        XCTAssertFalse(rows.isEmpty)
+        if let invalid = rows.first(where: { $0.count != 4 }) { return XCTFail(invalid.description) }
+        /// Case names as the fixture spells them: sorted lower_snake, "-" when empty.
+        func names(_ cases: [Any]) -> String {
+            let sorted = cases.map { name in
+                "\(name)".reduce(into: "") { $0 += $1.isUppercase ? "_" + $1.lowercased() : String($1) }
+            }.sorted()
+            return sorted.isEmpty ? "-" : sorted.joined(separator: ",")
+        }
+        for row in rows {
+            let session = await connect(firmware: row[0])
+            let found = session.aidlab.capabilities
+            XCTAssertEqual(names(Array(found.live)), row[1], "\(row[0]) live")
+            XCTAssertEqual(names(Array(found.store)), row[2], "\(row[0]) store")
+            XCTAssertEqual(names(Array(found.events)), row[3], "\(row[0]) events")
+            session.aidlab.disconnect()
+        }
+    }
+
     func testReservedV4TypeHeaderIdentifiesSyncThroughLifecycle() async throws {
         let session = await connect()
         let transport = session.transport
@@ -299,7 +322,7 @@ final class DeviceTests: XCTestCase {
         let pid = try await session.device.startSynchronization()
         XCTAssertEqual(pid, 513)
         await fulfillment(of: [syncStarted], timeout: 1)
-        XCTAssertEqual(session.delegate.syncStates, [.start])
+        XCTAssertEqual(session.delegate.syncStates, [.started])
         XCTAssertEqual(session.delegate.payloads.last?.options, 7)
         XCTAssertTrue(session.delegate.errors.isEmpty)
     }
@@ -315,30 +338,30 @@ final class DeviceTests: XCTestCase {
 
     func testCollectedDataIsLiveAndSynchronizedDataIsPast() async throws {
         let oneOfEach = try oneOfEachSession()
-        let expected: [(live: String, past: String, value: String?)] = [
-            ("didReceiveECG", "didReceivePastECG", nil),
-            ("didReceiveRespiration", "didReceivePastRespiration", nil),
-            ("didReceiveSkinTemperature", "didReceivePastSkinTemperature", "37.0"),
-            ("didReceiveAccelerometer", "didReceivePastAccelerometer", "1.0"),
-            ("didReceiveGyroscope", "didReceivePastGyroscope", nil),
-            ("didReceiveMagnetometer", "didReceivePastMagnetometer", "30.0"),
-            ("didReceiveQuaternion", "didReceivePastQuaternion", "1.0"),
-            ("didReceiveOrientation", "didReceivePastOrientation", nil),
-            ("didReceiveEDA", "didReceivePastEDA", "2.5"),
-            ("didReceiveGPS", "didReceivePastGPS", "52.25"),
-            ("didReceiveBodyPosition", "didReceivePastBodyPosition", "supine"),
-            ("didReceiveHeartRate", "didReceivePastHeartRate", "72"),
-            ("didReceiveRr", "didReceivePastRr", "800"),
-            ("didReceiveRespirationRate", "didReceivePastRespirationRate", "15"),
-            ("didReceiveSoundVolume", "didReceivePastSoundVolume", "60"),
-            ("didReceiveSteps", "didReceivePastSteps", "100"),
-            ("didReceiveSignalQuality", "didReceivePastSignalQuality", "87"),
-            ("didReceivePressure", "didReceivePastPressure", "1000"),
+        let expected: [(method: String, value: String?)] = [
+            ("didReceiveECG", nil),
+            ("didReceiveRespiration", nil),
+            ("didReceiveSkinTemperature", "37.0"),
+            ("didReceiveAcceleration", "1.0"),
+            ("didReceiveGyroscope", nil),
+            ("didReceiveMagnetometer", "30.0"),
+            ("didReceiveQuaternion", "1.0"),
+            ("didReceiveOrientation", nil),
+            ("didReceiveEDA", "2.5"),
+            ("didReceiveGPS", "52.25"),
+            ("didReceiveBodyPosition", "supine"),
+            ("didReceiveHeartRate", "72"),
+            ("didReceiveRRInterval", "800"),
+            ("didReceiveRespirationRate", "15"),
+            ("didReceiveSoundVolume", "60"),
+            ("didReceiveSteps", "100"),
+            ("didReceiveSignalQuality", "87"),
+            ("didReceivePressure", "1000"),
         ]
         let session = await connect()
         let delegate = session.delegate
         acknowledgeCommands(session.transport, pid: 1, processId: collectProcess)
-        _ = try await session.device.collect(dataTypes: [], dataTypesToStore: [], events: [.wearState, .activity, .user])
+        try await session.aidlab.collect(live: [], store: [], events: [.wearState, .activity, .user])
         session.transport.lifecycle(pid: 2, processId: syncProcess)
 
         session.transport.reply(pid: 1, oneOfEach)
@@ -348,23 +371,23 @@ final class DeviceTests: XCTestCase {
         await waitUntil { delegate.dataCalls.count >= live.count + expected.count && delegate.events.count >= 7 }
         let past = delegate.dataCalls.dropFirst(live.count)
 
-        XCTAssertEqual(live.map(\.method).sorted(), expected.map(\.live).sorted())
-        XCTAssertEqual(past.map(\.method).sorted(), expected.map(\.past).sorted())
-        for (liveMethod, pastMethod, value) in expected where value != nil {
-            XCTAssertEqual(live.first { $0.method == liveMethod }?.value, value, liveMethod)
-            XCTAssertEqual(past.first { $0.method == pastMethod }?.value, value, pastMethod)
+        XCTAssertEqual(live.map(\.method).sorted(), expected.map(\.method).sorted())
+        XCTAssertEqual(past.map(\.method).sorted(), expected.map(\.method).sorted())
+        XCTAssertTrue(live.allSatisfy { $0.acquisition == .live })
+        XCTAssertTrue(past.allSatisfy { $0.acquisition == .sync })
+        for (method, value) in expected where value != nil {
+            XCTAssertEqual(live.first { $0.method == method }?.value, value, method)
+            XCTAssertEqual(past.first { $0.method == method }?.value, value, method)
         }
         // Collect does not list the pressure wear state, so it arrives only through synchronization.
-        let expectedEvents: [any DeviceEvent] = [false, true].flatMap { isPast -> [any DeviceEvent] in
-            [WearStateEvent(timestamp: 1_700_000_000_000, endTimestamp: 1_700_000_000_000, confidence: nil,
-                            isPast: isPast, wearState: .placedProperly),
-             PressureWearStateEvent(timestamp: 1_700_000_000_000, endTimestamp: 1_700_000_000_000, confidence: nil,
-                                    isPast: isPast, wearState: .detached),
-             ActivityEvent(timestamp: 1_700_000_000_000, endTimestamp: nil, confidence: nil, isPast: isPast,
-                           activity: .walking),
-             UserEvent(timestamp: 1_700_000_000_500, endTimestamp: 1_700_000_000_500, confidence: nil, isPast: isPast)]
-        }.filter { $0.isPast || !($0 is PressureWearStateEvent) }
-        XCTAssertEqual(delegate.events.map { "\($0)" }, expectedEvents.map { "\($0)" })
+        let expectedEvents: [(startMs: UInt64, endMs: UInt64?, isPast: Bool, details: any DeviceEvent)] = [false, true].flatMap { isPast in
+            [(1_700_000_000_000, 1_700_000_000_000, isPast, WearStateEvent(confidence: nil, wearState: .placedProperly) as any DeviceEvent),
+             (1_700_000_000_000, 1_700_000_000_000, isPast, PressureWearStateEvent(confidence: nil, wearState: .detached)),
+             (1_700_000_000_000, nil, isPast, ActivityEvent(confidence: nil, activity: .walking)),
+             (1_700_000_000_500, 1_700_000_000_500, isPast, UserEvent(confidence: nil))]
+        }.filter { $0.isPast || !($0.details is PressureWearStateEvent) }
+        XCTAssertEqual(delegate.events.map { "\($0.startMs)|\($0.endMs.map(String.init) ?? "nil")|\($0.isPast)|\($0.details)" },
+                       expectedEvents.map { "\($0.startMs)|\($0.endMs.map(String.init) ?? "nil")|\($0.isPast)|\($0.details)" })
         XCTAssertTrue(delegate.errors.isEmpty)
     }
 
@@ -379,16 +402,16 @@ final class DeviceTests: XCTestCase {
                 transport.reply(pid: 0, [rejected, 0, 0, collectProcess, 5])
             }
         }
-        _ = try await session.device.collect(dataTypes: [], dataTypesToStore: [], events: [.wearState])
+        try await session.aidlab.collect(live: [], store: [], events: [.wearState])
         do {
-            _ = try await session.device.collect(dataTypes: [], dataTypesToStore: [], events: [.activity])
+            try await session.aidlab.collect(live: [], store: [], events: [.activity])
             XCTFail("The device rejected the second collect")
         } catch {}
 
         transport.reply(pid: 1, try oneOfEachSession())
 
         await waitUntil { !session.delegate.events.isEmpty }
-        XCTAssertEqual(session.delegate.events.map { "\(type(of: $0))" }, ["WearStateEvent"])
+        XCTAssertEqual(session.delegate.events.map { "\(type(of: $0.details))" }, ["WearStateEvent"])
     }
 
     func testEmptyPayloadReachesAProcessButNotTheShell() async throws {
@@ -422,9 +445,9 @@ final class DeviceTests: XCTestCase {
     /// Connects a device running `firmware`; connect returns after didConnect.
     private func connect(firmware: String = "4.0.3") async -> Session {
         let transport = MockTransport(firmware: firmware)
-        let session = Session(transport: transport, delegate: RecordingDelegate(), device: Device(transport: transport))
+        let session = Session(transport: transport, delegate: RecordingDelegate(), aidlab: Aidlab(transport: transport))
         do {
-            try await session.device.connect(delegate: session.delegate)
+            try await session.aidlab.connect(delegate: session.delegate)
         } catch {
             XCTFail("connect failed: \(error)")
         }
@@ -442,10 +465,10 @@ final class DeviceTests: XCTestCase {
     func testCommandsFromBackgroundTasksReachTheCoreOnTheMainQueue() async throws {
         let session = await connect()
         acknowledgeCommands(session.transport, pid: 1, processId: collectProcess)
-        let device = session.device
+        let aidlab = session.aidlab
 
         let pid = try await Task.detached {
-            try await device.collect(dataTypes: [.ecg], dataTypesToStore: [])
+            try await aidlab.collect(live: [.ecg], store: [])
         }.value
 
         XCTAssertEqual(pid, 1)
@@ -487,9 +510,12 @@ final class DeviceTests: XCTestCase {
     func testDisconnectFromInsideACoreCallbackEndsTheSessionOnce() async {
         let session = await connect()
         session.transport.disconnectsSynchronously = true
-        session.delegate.onPayload = { device in device.disconnect() }
+        session.delegate.onPayload = { aidlab in aidlab.disconnect() }
         let disconnected = expectation(description: "didDisconnect")
-        session.delegate.onDisconnect = { _ in disconnected.fulfill() }
+        session.delegate.onDisconnect = { aidlab in
+            XCTAssertTrue(aidlab === session.aidlab)
+            disconnected.fulfill()
+        }
 
         session.transport.reply(pid: 0, [0x09], requestAck: true)
 
@@ -502,12 +528,18 @@ final class DeviceTests: XCTestCase {
         let session = await connect()
         let reconnected = expectation(description: "second didConnect")
         let delegate = session.delegate
-        delegate.onDisconnect = { [unowned delegate] device in
+        delegate.onDisconnect = { [unowned delegate] aidlab in
             delegate.onConnect = { _ in reconnected.fulfill() }
-            Task { try await device.connect(delegate: delegate) }
+            Task {
+                do {
+                    try await aidlab.connect(delegate: delegate)
+                } catch {
+                    XCTFail("Reconnect failed: \(error)")
+                }
+            }
         }
 
-        session.device.disconnect()
+        session.aidlab.disconnect()
 
         await fulfillment(of: [reconnected], timeout: 2)
         XCTAssertEqual(delegate.connects, 2)
@@ -530,9 +562,7 @@ final class DeviceTests: XCTestCase {
         do {
             _ = try await session.device.startSynchronization()
             XCTFail("A NAK must fail the command")
-        } catch let error as AidlabError {
-            XCTAssertTrue(error.message.contains("NAK code 7"), error.message)
-        }
+        } catch AidlabError.frameRejected(code: 7) {}
         XCTAssertLessThan(Date().timeIntervalSince(start), 1)
 
         let pid = try await session.device.startSynchronization()
@@ -550,10 +580,23 @@ final class DeviceTests: XCTestCase {
         do {
             _ = try await session.device.startSynchronization()
             XCTFail("The reset must fail the pending command")
-        } catch {}
+        } catch AidlabError.protocolViolation {
+        } catch {
+            XCTFail("Unexpected \(error)")
+        }
 
         await waitUntil { session.delegate.disconnects == [.unknownError] }
-        XCTAssertEqual(session.delegate.errors.first?.code, .protocol)
+        XCTAssertTrue(session.delegate.errors.isEmpty)
+    }
+
+    func testProtocolErrorWithoutPendingCommandReachesDelegate() async {
+        let session = await connect()
+        session.transport.notify([0x04, 0x0A, 0x00, 0x00, 0x00])
+
+        await waitUntil { session.delegate.disconnects == [.unknownError] }
+        guard case .protocolViolation? = session.delegate.errors.first else {
+            return XCTFail("Expected a protocol violation")
+        }
     }
 
     func testMissedAckReportsATimeout() async {
@@ -562,8 +605,7 @@ final class DeviceTests: XCTestCase {
         do {
             _ = try await session.device.startSynchronization()
             XCTFail("A missed ACK must fail the command")
-        } catch let error as AidlabError {
-            XCTAssertEqual(error.code, .transport)
+        } catch AidlabError.timeout(.frameConfirmation) {
         } catch {
             XCTFail("Unexpected \(error)")
         }
@@ -595,6 +637,146 @@ final class DeviceTests: XCTestCase {
         XCTAssertEqual(pid, 2)
         try await raw.value
         XCTAssertEqual(transport.hostFrames.map(\.text), ["sync fast", "set led_brght 10"])
+    }
+
+    func testCommandsWaitTheirTurn() async throws {
+        // A, B, C issued without awaiting: each frame leaves only after the result of the command before it.
+        do {
+            let session = await connect()
+            let transport = session.transport
+            let aidlab = session.aidlab
+            let a = Task { try await aidlab.synchronization.start() }
+            let b = Task { try await aidlab.processes.send("ping") }
+            let c = Task { try await aidlab.collect(live: [.ecg], store: []) }
+            await waitUntil { transport.hostFrames.count == 1 }
+            transport.notify(ack)
+            try await Task.sleep(nanoseconds: 50_000_000)
+            XCTAssertEqual(transport.hostFrames.map(\.text), ["sync fast"])
+            transport.lifecycle(pid: 2, processId: syncProcess)
+            try await a.value
+            await waitUntil { transport.hostFrames.count == 2 }
+            try await Task.sleep(nanoseconds: 50_000_000)
+            XCTAssertEqual(transport.hostFrames.map(\.text), ["sync fast", "ping"])
+            // A raw command has its result once the device has the frame.
+            transport.notify(ack)
+            try await b.value
+            await waitUntil { transport.hostFrames.count == 3 }
+            transport.notify(ack)
+            transport.lifecycle(pid: 3, processId: collectProcess)
+            let collectPid = try await c.value
+            XCTAssertEqual(collectPid, 3)
+            XCTAssertTrue(transport.hostFrames[2].text.hasPrefix("collect"))
+        }
+
+        // A in flight, B waiting, the link drops: both fail and B is never sent.
+        do {
+            let session = await connect()
+            let transport = session.transport
+            let aidlab = session.aidlab
+            let dropped = Task { try await aidlab.synchronization.start() }
+            let unsent = Task { try await aidlab.processes.send("ping") }
+            await waitUntil { transport.hostFrames.count == 1 }
+            transport.notify(ack)
+            try await Task.sleep(nanoseconds: 50_000_000)
+            let start = Date()
+            transport.onDisconnect?(.deviceDisconnected, nil)
+            for task in [dropped, unsent] {
+                do {
+                    try await task.value
+                    XCTFail("A dropped link must fail the command")
+                } catch AidlabError.disconnected {}
+            }
+            XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+            XCTAssertEqual(transport.hostFrames.map(\.text), ["sync fast"])
+        }
+
+        // A in flight, B waiting and cancelled: B is never sent, A succeeds and so does C issued afterwards.
+        do {
+            let session = await connect()
+            let transport = session.transport
+            let aidlab = session.aidlab
+            let first = Task { try await aidlab.synchronization.start() }
+            let cancelled = Task { try await aidlab.processes.send("ping") }
+            await waitUntil { transport.hostFrames.count == 1 }
+            transport.notify(ack)
+            try await Task.sleep(nanoseconds: 50_000_000)
+            cancelled.cancel()
+            do {
+                try await cancelled.value
+                XCTFail("A cancelled command must not succeed")
+            } catch is CancellationError {}
+            transport.lifecycle(pid: 2, processId: syncProcess)
+            try await first.value
+            acknowledgeCommands(transport, pid: 3, processId: collectProcess)
+            let afterCancel = try await aidlab.collect(live: [.ecg], store: [])
+            XCTAssertEqual(afterCancel, 3)
+            XCTAssertEqual(transport.hostFrames.map { $0.text.prefix(7) }, ["sync fa", "collect"])
+        }
+
+        // A times out: B is then sent and succeeds.
+        do {
+            let session = await connect()
+            let transport = session.transport
+            let aidlab = session.aidlab
+            session.device.commandTimeout = 0.2
+            transport.onHostFrame = { [unowned transport] frame in
+                transport.notify(ack)
+                if frame.text.hasPrefix("collect") {
+                    transport.lifecycle(pid: 3, processId: collectProcess)
+                }
+            }
+            let timedOut = Task { try await aidlab.synchronization.start() }
+            let next = Task { try await aidlab.collect(live: [.ecg], store: []) }
+            do {
+                try await timedOut.value
+                XCTFail("An unanswered command must time out")
+            } catch AidlabError.timeout(.command) {}
+            let afterTimeout = try await next.value
+            XCTAssertEqual(afterTimeout, 3)
+            XCTAssertEqual(transport.hostFrames.map { $0.text.prefix(7) }, ["sync fa", "collect"])
+        }
+
+        // Streaming live, A in flight, B waiting, the app disconnects: B fails at once unsent, A finishes, the stream
+        // stops after A and the link closes.
+        do {
+            let session = await connect()
+            let transport = session.transport
+            let aidlab = session.aidlab
+            acknowledgeCommands(transport, pid: 3, processId: collectProcess)
+            _ = try await aidlab.collect(live: [.ecg], store: [])
+            transport.onHostFrame = nil
+            let inFlight = Task { try await aidlab.synchronization.start() }
+            let unsent = Task { try await aidlab.processes.send("ping") }
+            await waitUntil { transport.hostFrames.count == 2 }
+            transport.notify(ack)
+            aidlab.disconnect()
+            do {
+                try await unsent.value
+                XCTFail("A disconnect must fail a command not yet sent")
+            } catch AidlabError.disconnected {}
+            acknowledgeCommands(transport, pid: 3, processId: collectProcess)
+            transport.lifecycle(pid: 2, processId: syncProcess)
+            _ = try await inFlight.value
+            await waitUntil { session.delegate.disconnects == [.appDisconnected] }
+            XCTAssertEqual(transport.hostFrames.map { $0.text.prefix(7) }, ["collect", "sync fa", "collect"])
+        }
+
+        // Not streaming: the app disconnect closes at once and fails the command in flight.
+        do {
+            let session = await connect()
+            let transport = session.transport
+            let aidlab = session.aidlab
+            let inFlight = Task { try await aidlab.synchronization.start() }
+            await waitUntil { transport.hostFrames.count == 1 }
+            transport.notify(ack)
+            aidlab.disconnect()
+            do {
+                try await inFlight.value
+                XCTFail("A disconnect must fail the command in flight when nothing streams")
+            } catch AidlabError.disconnected {}
+            await waitUntil { session.delegate.disconnects == [.appDisconnected] }
+            XCTAssertEqual(transport.hostFrames.map(\.text), ["sync fast"])
+        }
     }
 
     func testRawShellCommandCompletesOnceDelivered() async throws {
@@ -692,9 +874,7 @@ final class DeviceTests: XCTestCase {
         do {
             _ = try await session.device.stopSynchronization()
             XCTFail("a disconnect must fail the stop")
-        } catch let error as AidlabError {
-            XCTAssertEqual(error.message, "Device disconnected")
-        }
+        } catch AidlabError.disconnected {}
     }
 
     func testSyncStopFailsWhenTheSyncIsKilledInsteadOfExiting() async throws {
@@ -712,9 +892,7 @@ final class DeviceTests: XCTestCase {
         do {
             _ = try await session.device.stopSynchronization()
             XCTFail("kill_failure must reject the stop")
-        } catch let error as AidlabError {
-            XCTAssertEqual(error.rejectionReason, .noSuchProcess)
-        }
+        } catch AidlabError.commandRejected("sync", .noSuchProcess) {}
     }
 
     func testSyncStopFailsWhenTheShellRejectsTheSyncInsteadOfExiting() async throws {
@@ -732,9 +910,7 @@ final class DeviceTests: XCTestCase {
         do {
             _ = try await session.device.stopSynchronization()
             XCTFail("a rejection must fail the stop")
-        } catch let error as AidlabError {
-            XCTAssertEqual(error.rejectionReason, .busy)
-        }
+        } catch AidlabError.commandRejected("sync", .busy) {}
     }
 
     func testStopOfASyncThatEndedReturnsNil() async throws {
@@ -766,7 +942,9 @@ final class DeviceTests: XCTestCase {
             _ = try await session.device.stopSynchronization()
             XCTFail("kill_failure must reject the stop")
         } catch let error as AidlabError {
-            XCTAssertEqual(error.rejectionReason, .noSuchProcess)
+            guard case .commandRejected("sync", .noSuchProcess) = error else {
+                return XCTFail("Unexpected \(error)")
+            }
             XCTAssertEqual(error.message, "sync: no such process")
         }
         XCTAssertEqual(transport.hostFrames.map(\.pid), [0, 4])
@@ -787,10 +965,13 @@ final class DeviceTests: XCTestCase {
             }
 
             do {
-                _ = try await session.device.collect(dataTypes: [.ecg], dataTypesToStore: [])
+                try await session.aidlab.collect(live: [.ecg], store: [])
                 XCTFail("\(answer) must reject collect")
             } catch let error as AidlabError {
-                XCTAssertEqual(error.rejectionReason, reason)
+                guard case let .commandRejected("collect", reported) = error else {
+                    return XCTFail("Unexpected \(error)")
+                }
+                XCTAssertEqual(reported, reason)
                 XCTAssertEqual(error.message, message)
             }
         }
@@ -837,13 +1018,14 @@ final class DeviceTests: XCTestCase {
 
     func testOneAddressHasOneConnectedDevice() async {
         let session = await connect()
-        let other = Device(transport: session.transport)
+        let other = Aidlab(transport: session.transport)
 
         do {
             try await other.connect(delegate: RecordingDelegate())
-            XCTFail("a second Device connected to the same address")
+            XCTFail("a second Aidlab connected to the same address")
+        } catch AidlabError.alreadyConnected {
         } catch {
-            XCTAssertEqual((error as? AidlabError)?.message, "Another Device is connected to \(session.transport.address)")
+            XCTFail("Unexpected \(error)")
         }
     }
 
@@ -862,7 +1044,7 @@ final class DeviceTests: XCTestCase {
         let session = await connect()
         acknowledgeCommands(session.transport, pid: 3, processId: collectProcess)
 
-        let pid = try await session.device.stopCollect()
+        let pid = try await session.aidlab.stopLive()
 
         XCTAssertEqual(pid, 3)
         XCTAssertEqual(session.transport.hostFrames.map(\.text), ["collect off"])
@@ -877,9 +1059,9 @@ final class DeviceTests: XCTestCase {
             let session = await connect(firmware: firmware)
             acknowledgeCommands(session.transport, pid: 1, processId: collectProcess)
 
-            _ = try await session.device.collect(dataTypes: [.ecg], dataTypesToStore: [])
-            let collected = try await session.device.collect(dataTypes: [.ecg], dataTypesToStore: [])
-            let stopped = try await session.device.stopCollect()
+            try await session.aidlab.collect(live: [.ecg], store: [])
+            let collected = try await session.aidlab.collect(live: [.ecg], store: [])
+            let stopped = try await session.aidlab.stopLive()
 
             XCTAssertEqual(collected, 1, firmware)
             XCTAssertEqual(stopped, 1, firmware)
@@ -905,8 +1087,8 @@ final class DeviceTests: XCTestCase {
             transport.reply(pid: 1, Array("RECEIVED".utf8))
         }
 
-        _ = try await session.device.collect(dataTypes: [.rr, .bodyPosition, .respirationRate, .pressure],
-                                             dataTypesToStore: [.ecg, .rr], events: [.activity])
+        try await session.aidlab.collect(live: [.rr, .bodyPosition, .respirationRate, .pressure],
+                                         store: [.ecg, .rr], events: [.activity])
 
         XCTAssertEqual(transport.hostFrames.map(\.text), [
             "sync enable ecg", "sync disable respir", "sync disable temper", "sync enable heartR",
@@ -927,10 +1109,10 @@ final class DeviceTests: XCTestCase {
             transport.lifecycle(pid: 1, processId: syncProcess)
             transport.reply(pid: 1, Array("RECEIVED".utf8))
         }
-        let device = session.device
+        let aidlab = session.aidlab
 
-        async let first = device.collect(dataTypes: [.ecg], dataTypesToStore: [.ecg])
-        async let second = device.collect(dataTypes: [.rr], dataTypesToStore: [])
+        async let first = aidlab.collect(live: [.ecg], store: [.ecg])
+        async let second = aidlab.collect(live: [.rr], store: [])
         _ = try await (first, second)
 
         XCTAssertEqual(transport.hostFrames.count, 16)
@@ -945,7 +1127,7 @@ final class DeviceTests: XCTestCase {
             transport.lifecycle(pid: 0, processId: syncProcess, status: rejected)
         }
 
-        let pid = try await session.device.collect(dataTypes: [.ecg], dataTypesToStore: [])
+        let pid = try await session.aidlab.collect(live: [.ecg], store: [])
 
         XCTAssertEqual(pid, 1)
     }
@@ -959,7 +1141,7 @@ final class DeviceTests: XCTestCase {
                 if processId == syncProcess {
                     return try await session.device.startSynchronization()
                 }
-                return try await session.device.collect(dataTypes: [.ecg], dataTypesToStore: [])
+                return try await session.aidlab.collect(live: [.ecg], store: [])
             }
             transport.onHostFrame = { [unowned transport] _ in
                 transport.lifecycle(pid: 0, processId: 0, status: rejected)
@@ -1002,12 +1184,12 @@ final class DeviceTests: XCTestCase {
             transport.lifecycle(pid: pid, processId: collectProcess)
             transport.lifecycle(pid: pid + 1, processId: syncProcess)
         }
-        _ = try await session.device.collect(dataTypes: [.ecg], dataTypesToStore: [])
+        try await session.aidlab.collect(live: [.ecg], store: [])
         // Firmware before 3.7.113 reports the ended collect process with a wrong process ID.
         transport.lifecycle(pid: 1, processId: 1, status: exited)
         await waitUntil { session.delegate.exits.map(\.pid) == [1] }
 
-        let pid = try await session.device.collect(dataTypes: [.ecg], dataTypesToStore: [])
+        let pid = try await session.aidlab.collect(live: [.ecg], store: [])
 
         XCTAssertEqual(pid, 3)
         XCTAssertEqual(transport.hostFrames.last?.pid, 0)
@@ -1017,7 +1199,7 @@ final class DeviceTests: XCTestCase {
         let session = await connect(firmware: "3.7.113")
 
         do {
-            _ = try await session.device.collect(dataTypes: [.ecg], dataTypesToStore: [.eda])
+            _ = try await session.device.collect(liveFlags: DataType.ecg.flag, storeFlags: DataType.eda.flag, events: [])
             XCTFail("Firmware 3.7.113 has no EDA")
         } catch {
             XCTAssertEqual((error as? AidlabError)?.message, "Firmware 3.7.113 does not support eda")
@@ -1030,7 +1212,7 @@ final class DeviceTests: XCTestCase {
         let session = await connect(firmware: "3.5.61")
 
         do {
-            _ = try await session.device.collect(dataTypes: [], dataTypesToStore: [.soundVolume])
+            try await session.aidlab.collect(live: [], store: [.soundVolume])
             XCTFail("Legacy firmware has no sound volume storage")
         } catch {}
 
@@ -1047,13 +1229,14 @@ final class DeviceTests: XCTestCase {
     func testRevisionThatTheCoreRejectsDoesNotConnect() async {
         let transport = MockTransport(firmware: "4.0")
         let delegate = RecordingDelegate()
-        let device = Device(transport: transport)
+        let aidlab = Aidlab(transport: transport)
 
         do {
-            try await device.connect(delegate: delegate)
+            try await aidlab.connect(delegate: delegate)
             XCTFail("connect accepted a revision that the core rejects")
+        } catch AidlabError.unsupportedFirmware("4.0") {
         } catch {
-            XCTAssertEqual((error as? AidlabError)?.message, "Unsupported firmware revision 4.0")
+            XCTFail("Unexpected \(error)")
         }
         XCTAssertEqual(delegate.connects, 0)
         XCTAssertEqual(delegate.disconnects, [])
@@ -1062,16 +1245,16 @@ final class DeviceTests: XCTestCase {
     func testOnDeviceAnalysisEventsCarryTheirWfdbFieldsAndModelVersion() {
         let start: UInt64 = 1_700_000_000_000
         let cases: [((any DeviceEvent)?, any DeviceEvent)] = [
-            (decodedEvent(5, code: 5, end: start, confidence: 0.875, modelVersion: 0x0201_0003, past: true),
-             EcgEvent(timestamp: start, endTimestamp: start, confidence: 0.875, isPast: true, anntyp: 5, subtyp: 0, aux: nil, rhythm: nil, modelVersion: "2.1.3")),
+            (decodedEvent(5, code: 5, end: start, confidence: 0.875, modelVersion: 0x0201_0003),
+             ECGEvent(confidence: 0.875, anntyp: 5, subtyp: 0, aux: nil, rhythm: nil, modelVersion: "2.1.3")),
             (decodedEvent(5, code: 28, confidence: 0.75, modelVersion: 0x0201_0003, aux: "(AFIB"),
-             EcgEvent(timestamp: start, endTimestamp: nil, confidence: 0.75, isPast: false, anntyp: 28, subtyp: 0, aux: "(AFIB", rhythm: .atrialFibrillation, modelVersion: "2.1.3")),
+             ECGEvent(confidence: 0.75, anntyp: 28, subtyp: 0, aux: "(AFIB", rhythm: .atrialFibrillation, modelVersion: "2.1.3")),
             (decodedEvent(5, code: 28, end: start + 30000, confidence: 0.8, modelVersion: 0x0201_0003, aux: "(AFIB"),
-             EcgEvent(timestamp: start, endTimestamp: start + 30000, confidence: 0.8, isPast: false, anntyp: 28, subtyp: 0, aux: "(AFIB", rhythm: .atrialFibrillation, modelVersion: "2.1.3")),
+             ECGEvent(confidence: 0.8, anntyp: 28, subtyp: 0, aux: "(AFIB", rhythm: .atrialFibrillation, modelVersion: "2.1.3")),
             (decodedEvent(5, code: 14, end: start + 30000, subtyp: 0x10),
-             EcgEvent(timestamp: start, endTimestamp: start + 30000, confidence: nil, isPast: false, anntyp: 14, subtyp: 16, aux: nil, rhythm: .noise, modelVersion: nil)),
+             ECGEvent(confidence: nil, anntyp: 14, subtyp: 16, aux: nil, rhythm: .noise, modelVersion: nil)),
             (decodedEvent(6, code: 4, end: start + 1000, modelVersion: 0x0201_0003),
-             SleepEvent(timestamp: start, endTimestamp: start + 1000, confidence: nil, isPast: false, period: .deep, modelVersion: "2.1.3")),
+             SleepEvent(confidence: nil, period: .deep, modelVersion: "2.1.3")),
         ]
         for (decoded, expected) in cases {
             XCTAssertEqual(decoded.map { "\($0)" }, "\(expected)")
@@ -1079,10 +1262,14 @@ final class DeviceTests: XCTestCase {
         // Types this SDK version does not know: 7 of older development firmware and 8 of a later core.
         XCTAssertNil(decodedEvent(7, code: 6 << 8 | 1))
         XCTAssertNil(decodedEvent(8, code: 0))
+        // Exercises: a known code, the core's "none" and a code of a later core.
+        XCTAssertEqual((decodedEvent(3, code: 6) as? ExerciseEvent)?.exercise, .plank)
+        XCTAssertNil(decodedEvent(3, code: -1))
+        XCTAssertNil(decodedEvent(3, code: 7))
     }
 
-    func testEcgRhythmFollowsTheWfdbAnnotation() {
-        let cases: [(anntyp: Int32, aux: String?, subtyp: Int8, rhythm: EcgRhythm?)] = [
+    func testECGRhythmFollowsTheWfdbAnnotation() {
+        let cases: [(anntyp: Int32, aux: String?, subtyp: Int8, rhythm: ECGRhythm?)] = [
             (28, "(AFIB", 0, .atrialFibrillation),
             (28, "(SBR", 0, .sinusBradycardia),
             (28, "(N", 0, .normalSinus),
@@ -1097,7 +1284,7 @@ final class DeviceTests: XCTestCase {
             (16, nil, 0, nil),
         ]
         for (anntyp, aux, subtyp, rhythm) in cases {
-            let event = decodedEvent(5, code: anntyp, aux: aux, subtyp: subtyp) as? EcgEvent
+            let event = decodedEvent(5, code: anntyp, aux: aux, subtyp: subtyp) as? ECGEvent
             XCTAssertNotNil(event)
             XCTAssertEqual(event?.rhythm, rhythm, "\(anntyp) \(aux ?? "nil") \(subtyp)")
         }
@@ -1116,7 +1303,7 @@ final class DeviceTests: XCTestCase {
         let session = await connect(firmware: "3.7.113")
 
         do {
-            _ = try await session.device.collect(dataTypes: [.ecg], dataTypesToStore: [.eda],
+            _ = try await session.device.collect(liveFlags: DataType.ecg.flag, storeFlags: DataType.eda.flag,
                                                  events: [.ecg, .sleep])
             XCTFail("Aidlab 1 detects no events")
         } catch {
@@ -1128,12 +1315,12 @@ final class DeviceTests: XCTestCase {
 
         let withoutEvents = await connect(firmware: "3.7.113")
         acknowledgeCommands(withoutEvents.transport, pid: 1, processId: collectProcess)
-        _ = try await withoutEvents.device.collect(dataTypes: [.ecg], dataTypesToStore: [.heartRate])
+        try await withoutEvents.aidlab.collect(live: [.ecg], store: [.heartRate])
         XCTAssertEqual(withoutEvents.transport.hostFrames.map(\.text), ["collect flags 00000001 00000100"])
     }
 
     func testAidlab2CollectSendsTheDataTypesAndDetectorsThatTheEventsNeed() async throws {
-        let cases: [(events: [DeviceEventType], command: String)] = [
+        let cases: [(events: [EventType], command: String)] = [
             ([.ecg, .sleep], "collect flags 00000001 00000100 00000060"),
             ([], "collect flags 00000001 00000100 00000000"),
             // Only the detectors of Aidlab 2 reach the events mask.
@@ -1144,7 +1331,7 @@ final class DeviceTests: XCTestCase {
         for (events, command) in cases {
             let session = await connect(firmware: "4.0.3")
             acknowledgeCommands(session.transport, pid: 1, processId: collectProcess)
-            _ = try await session.device.collect(dataTypes: [.ecg], dataTypesToStore: [.heartRate], events: events)
+            try await session.aidlab.collect(live: [.ecg], store: [.heartRate], events: events)
             XCTAssertEqual(session.transport.hostFrames.map(\.text), [command], "\(events)")
         }
     }

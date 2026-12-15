@@ -1,0 +1,4 @@
+module AidlabCore {
+    header "shared.h"
+    export *
+}

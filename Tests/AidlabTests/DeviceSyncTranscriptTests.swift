@@ -2,11 +2,9 @@
 //  Copyright © 2026 Aidlab. All rights reserved.
 //
 
-// Byte sequences the firmware sends around `sync stop` and `sync clear`, as its code writes them: Aidlab 1 at tag
-// 3.7.115 (ProcessManager.cpp create_process/kill_process, Sync.cpp) and Aidlab 2 at firmware-esp32 5e1fd7a
-// (process_manager.cpp sendLifecycle/finishAnswer, sync.cpp).
+// Synchronization transcripts from Aidlab 1 (3.7.115) and Aidlab 2 (4.x).
 
-@testable import Aidlab
+@testable import AidlabSDK
 import CoreBluetooth
 import XCTest
 
@@ -66,6 +64,7 @@ private final class TranscriptTransport: AidlabTransport, @unchecked Sendable {
 
     let firmware: String
     private(set) var writes: [[UInt8]] = []
+    var onWrite: (() -> Void)?
     private var notifications: [CBUUID: (Data) -> Void] = [:]
 
     init(firmware: String) {
@@ -99,6 +98,7 @@ private final class TranscriptTransport: AidlabTransport, @unchecked Sendable {
             if bytes.count >= 20, bytes[0] == 4, bytes[16] & 0x04 != 0 {
                 notify([0x06])
             }
+            onWrite?()
         }
         if withResponse {
             DispatchQueue.main.async { completion(.success(())) }
@@ -130,22 +130,41 @@ private final class TranscriptTransport: AidlabTransport, @unchecked Sendable {
             v31(payload, pid: pid, options: options).forEach(notify)
         }
     }
+
+    func respond(_ response: String) {
+        if response == "drop" {
+            DispatchQueue.main.async { self.onDisconnect?(.deviceDisconnected, nil) }
+            return
+        }
+        let fields = response.split(separator: ":")
+        guard fields.count == 2, let pid = UInt16(fields[1]) else { return XCTFail(response) }
+        switch fields[0] {
+        case "accept": send(lifecycle(accepted, pid, syncProcess))
+        case "collect": send(lifecycle(accepted, pid, 8))
+        case "exit": send(lifecycle(exited, pid, syncProcess))
+        case "reject": send(lifecycle(rejected, pid, syncProcess, 6))
+        case "started": send([0], pid: pid, options: syncOptions(syncStart))
+        case "stopped": send([0], pid: pid, options: syncOptions(syncStop))
+        case "completed": send([0], pid: pid, options: syncOptions(syncEnd))
+        case "empty": send([0], pid: pid, options: syncOptions(5))
+        default: XCTFail(response)
+        }
+    }
 }
 
-private final class TranscriptDelegate: DeviceDelegate, @unchecked Sendable {
+private final class TranscriptDelegate: AidlabDelegate, @unchecked Sendable {
     var exits: [(pid: UInt16, status: Int?)] = []
-    var syncStates: [SyncState] = []
+    var syncStates: [AidlabSynchronization.Update] = []
 
-    func didConnect(_: Device) {}
-    func didDisconnect(_: Device, reason _: DisconnectReason) {}
-    func didReceiveError(_: Device, error _: AidlabError) {}
+    func didReceiveError(_: Aidlab, error _: AidlabError) {}
 
-    func processDidExit(_: Device, pid: UInt16, exitStatus: Int?) {
+    func processDidExit(_: Aidlab, pid: UInt16, exitStatus: Int?) {
         exits.append((pid, exitStatus))
     }
 
-    func syncStateDidChange(_: Device, state: SyncState) {
-        syncStates.append(state)
+    func synchronizationDidUpdate(_: Aidlab, update: AidlabSynchronization.Update) {
+        if case .progress = update { return }
+        syncStates.append(update)
     }
 }
 
@@ -157,6 +176,78 @@ private struct Session {
 
 @MainActor
 final class DeviceSyncTranscriptTests: XCTestCase {
+    func testSharedSyncContract() async throws {
+        let path = ProcessInfo.processInfo.environment["AIDLAB_SYNC_CONTRACT"]
+        let local = URL(fileURLWithPath: "../../../../tests/fixtures/sync-contract.txt",
+                        relativeTo: URL(fileURLWithPath: #filePath)).standardizedFileURL
+        let url = path.map { URL(fileURLWithPath: $0) } ?? local
+        if path == nil, !FileManager.default.fileExists(atPath: url.path) {
+            throw XCTSkip("Set AIDLAB_SYNC_CONTRACT to replay the cross-platform synchronization contract.")
+        }
+        let rows = try String(contentsOf: url, encoding: .utf8).split(whereSeparator: \.isNewline)
+            .map { $0.split(whereSeparator: \.isWhitespace).map(String.init) }
+            .filter { !$0.isEmpty && !$0[0].hasPrefix("#") }
+        XCTAssertFalse(rows.isEmpty)
+        if let invalid = rows.first(where: { $0.count != 8 }) { return XCTFail(invalid.description) }
+        for (_, steps) in Dictionary(grouping: rows, by: { $0[0] }) {
+            let first = try XCTUnwrap(steps.first)
+            let transport = TranscriptTransport(firmware: first[1])
+            let sensor = Aidlab(transport: transport)
+            let delegate = TranscriptDelegate()
+            try await sensor.connect(delegate: delegate)
+            defer { sensor.disconnect() }
+            for row in steps {
+                XCTAssertEqual(row[1], transport.firmware)
+                try await replay(row, sensor: sensor, transport: transport, delegate: delegate)
+            }
+        }
+    }
+
+    private func replay(_ row: [String], sensor: Aidlab, transport: TranscriptTransport, delegate: TranscriptDelegate) async throws {
+        func list(_ field: String) -> [String] {
+            field == "-" ? [] : field.split(separator: ",").map(String.init)
+        }
+        let action = row[2], responses = list(row[4]), context = row.joined(separator: " ")
+        delegate.syncStates.removeAll()
+        delegate.exits.removeAll()
+        let before = transport.writes.count
+        let commands = ["start": "sync fast", "stop": "sync stop", "clear": "sync clear", "collect": "collect flags 00000000 00000000"]
+        let command = try XCTUnwrap(commands[action], context)
+        if row[3] != "-" {
+            let target = try XCTUnwrap(UInt16(row[3]), context)
+            transport.onWrite = { [unowned transport] in
+                let bytes = Array(transport.writes.dropFirst(before).joined())
+                let header = transport.firmware.hasPrefix("4.") ? 20 : 7
+                guard bytes.count >= header + command.utf8.count + 1 else { return }
+                transport.onWrite = nil
+                XCTAssertEqual(UInt16(bytes[5]) | (UInt16(bytes[6]) << 8), target, context)
+                XCTAssertEqual(Array(bytes.dropFirst(header).prefix(while: { $0 != 0 })), Array(command.utf8), context)
+                responses.forEach(transport.respond)
+            }
+        }
+        do {
+            switch action {
+            case "start": try await sensor.synchronization.start()
+            case "stop": try await sensor.synchronization.stop()
+            case "clear": try await sensor.synchronization.clear()
+            case "collect": try await sensor.collect(live: [], store: [])
+            default: return XCTFail(context)
+            }
+            XCTAssertFalse(responses.contains("drop") || responses.contains("reject:0"), context)
+        } catch AidlabError.commandRejected("sync", .busy) {
+            XCTAssertTrue(responses.contains("reject:0"), context)
+        } catch AidlabError.disconnected {
+            XCTAssertTrue(responses.contains("drop"), context)
+        }
+        // The last notifications may follow command acceptance on the main queue.
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertNil(transport.onWrite, context)
+        if row[3] == "-" { XCTAssertEqual(transport.writes.count, before, context) }
+        XCTAssertEqual(delegate.syncStates.map { String(describing: $0) }, list(row[5]), context)
+        XCTAssertEqual(delegate.exits.map { String($0.pid) }, list(row[6]), context)
+        XCTAssertEqual(String(sensor.synchronization.isRunning), row[7], context)
+    }
+
     // -- Aidlab 1 3.7.115 -----------------------------------------------------
 
     func testAidlab1StopEndsWithTheExitOfTheRunningSyncThenClearRuns() async throws {
@@ -188,7 +279,7 @@ final class DeviceSyncTranscriptTests: XCTestCase {
         let cleared = try await clear.value
         XCTAssertEqual(cleared, 4)
         await waitUntil { delegate.exits.count == 2 }
-        XCTAssertEqual(delegate.syncStates, [.start, .stop])
+        XCTAssertEqual(delegate.syncStates, [.started, .stopped])
         XCTAssertEqual(delegate.exits.map(\.pid), [4, 4])
         XCTAssertEqual(delegate.exits.map(\.status), [nil, nil])
     }
@@ -204,9 +295,7 @@ final class DeviceSyncTranscriptTests: XCTestCase {
         do {
             _ = try await clear.value
             XCTFail("create_failure must reject the clear")
-        } catch let error as AidlabError {
-            XCTAssertEqual(error.rejectionReason, .unknown)
-        }
+        } catch AidlabError.commandRejected("sync", .unknown) {}
     }
 
     func testAidlab1SyncThatEndsBeforeItsStopLeavesTheStopToANewOne() async throws {
@@ -226,7 +315,7 @@ final class DeviceSyncTranscriptTests: XCTestCase {
         let stoppedPid = try await stop.value
         XCTAssertEqual(stoppedPid, 4)
         await waitUntil { delegate.exits.count == 2 && delegate.syncStates.count == 3 }
-        XCTAssertEqual(delegate.syncStates, [.start, .end, .stop])
+        XCTAssertEqual(delegate.syncStates, [.started, .completed, .stopped])
         XCTAssertEqual(delegate.exits.map(\.pid), [4, 4])
         XCTAssertEqual(delegate.exits.map(\.status), [nil, nil])
     }
@@ -271,9 +360,7 @@ final class DeviceSyncTranscriptTests: XCTestCase {
         do {
             _ = try await clear.value
             XCTFail("a busy rejection must fail the clear")
-        } catch let error as AidlabError {
-            XCTAssertEqual(error.rejectionReason, .busy)
-        }
+        } catch AidlabError.commandRejected("sync", .busy) {}
     }
 
     func testAidlab2SyncThatEndsBeforeItsStopMakesTheStopReturnNil() async throws {
@@ -290,7 +377,7 @@ final class DeviceSyncTranscriptTests: XCTestCase {
         let stoppedPid = try await stop.value
         XCTAssertNil(stoppedPid)
         await waitUntil { delegate.syncStates.count == 2 }
-        XCTAssertEqual(delegate.syncStates, [.start, .end])
+        XCTAssertEqual(delegate.syncStates, [.started, .completed])
     }
 
     func testStopWaitsForExitPastTheCommandTimeoutAfterAcceptance() async throws {
@@ -335,8 +422,7 @@ final class DeviceSyncTranscriptTests: XCTestCase {
         do {
             _ = try await stop.value
             XCTFail("A missing exited must time out")
-        } catch let error as AidlabError {
-            XCTAssertEqual(error.message, "Timed out waiting for process exit")
+        } catch AidlabError.timeout(.processExit) {
             XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(acceptedAt), 1.4)
         }
 
@@ -359,15 +445,17 @@ final class DeviceSyncTranscriptTests: XCTestCase {
     private func startSync(firmware: String, pid: UInt16) async throws -> Session {
         let transport = TranscriptTransport(firmware: firmware)
         let delegate = TranscriptDelegate()
-        let device = Device(transport: transport)
-        try await device.connect(delegate: delegate)
+        let aidlab = Aidlab(transport: transport)
+        try await aidlab.connect(delegate: delegate)
+        // The link's commands return their PIDs.
+        let device = aidlab.device
         let started = Task { try await device.startSynchronization() }
         await waitUntil { transport.commandText.contains("sync fast") }
         transport.send(lifecycle(accepted, pid, syncProcess))
         transport.send(Array("sync start".utf8), pid: pid, options: syncOptions(syncStart))
         let startedPid = try await started.value
         XCTAssertEqual(startedPid, pid)
-        await waitUntil { delegate.syncStates == [.start] }
+        await waitUntil { delegate.syncStates == [.started] }
         return Session(transport: transport, delegate: delegate, device: device)
     }
 
