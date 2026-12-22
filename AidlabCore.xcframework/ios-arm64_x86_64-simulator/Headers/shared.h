@@ -265,9 +265,9 @@ SHARED_EXPORT uint64_t AidlabSDK_unsupported_events(uint64_t events, const void*
 
 /// Turns the data types and events requested from collect into the masks of `collect flags <live> <store> <events>`.
 /// `live` and `store` set bit `n` for the data type with value `n`, `events` bit `n` for the EventType with value `n`.
-/// Adds to `live` and `store` the data types the events need: activity (5) to both for eventTypeActivity, pressure to
-/// `live` for eventTypePressureWearState, motion and orientation to `live` for eventTypeExercise. Leaves in `events`
-/// only the on-device detectors, eventTypeEcg and eventTypeSleep.
+/// Adds to `live` and `store` the data types the events need: activity (5) to `live` and to a
+/// non-empty `store` for eventTypeActivity, pressure to `live` for eventTypePressureWearState, motion and orientation
+/// to `live` for eventTypeExercise. Leaves in `events` only the on-device detectors, eventTypeEcg and eventTypeSleep.
 SHARED_EXPORT void AidlabSDK_collect_flags(uint64_t* live, uint64_t* store, uint64_t* events, const void* aidlabSDK);
 
 /// Sets the events the event callback reports live, as a mask with bit `n` for the EventType with value `n`, and

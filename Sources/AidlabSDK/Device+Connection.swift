@@ -187,8 +187,8 @@ extension Device {
                     device.serialNumber = serial
                     device.firmwareRevision = firmware
                     device.hardwareRevision = hardware
-                    if device.usesV4Protocol(), let radio = device.transport as? CharacteristicDiscovery,
-                       radio.hasCharacteristic(sessionFormatUUID, service: userServiceUUID) {
+                    if device.usesV4Protocol(),
+                       device.transport.hasCharacteristic(sessionFormatUUID, service: userServiceUUID) {
                         read(sessionFormatUUID) { device, result in
                             try device.decodeSessionFormat(result.get())
                             device.configureAidlab()

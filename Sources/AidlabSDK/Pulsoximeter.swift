@@ -71,6 +71,8 @@ public final class Pulsoximeter {
     public nonisolated var address: UUID { device.address }
     public var name: String? { device.name }
     public var rssi: Int { device.rssi.intValue }
+    /// Whether connection setup has completed and the link remains open.
+    public var isConnected: Bool { device.connectionPhase == .connected && device.resetReason == nil }
 
     init(device: Device) {
         self.device = device

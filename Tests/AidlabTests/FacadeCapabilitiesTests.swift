@@ -11,12 +11,12 @@ import Testing
     let radio = Replay()
     let device = Aidlab(transport: radio)
     device.device.name = "Aidlab 2 Pro"
-    #expect(device.capabilities.live.isEmpty)
+    #expect(device.capabilities.live.isEmpty && !device.isConnected)
     let receiver = Receiver()
     defer { #expect(receiver.errors.isEmpty) }
     try await device.connect(delegate: receiver)
     defer { device.disconnect() }
-    #expect(device.name == "Aidlab 2 Pro")
+    #expect(device.name == "Aidlab 2 Pro" && device.isConnected)
     #expect(device.supports(.gps))
     #expect(!device.supports(.pressure))
     do {
@@ -43,16 +43,17 @@ import Testing
     await radio.finishSynchronization()
     try await aidlab.collect(live: [.heartRate], store: [.ecg])
     try await aidlab.collect(live: [.ecg], store: [])
-    try await aidlab.collect(live: [], store: [], events: [.activity])
+    try await aidlab.collect(live: [], store: [.heartRate], events: [.activity])
     #expect(radio.commands == [
         "sync fast --accept=cbor",
         "collect flags 00000100 00000001 00000000",
         "collect --format=cbor flags 00000001 00000000 00000000",
-        "collect --format=cbor flags 00000020 00000020 00000000"
+        "collect --format=cbor flags 00000020 00000120 00000000"
     ])
     await withCheckedContinuation { done in
         receiver.onDisconnect = { done.resume() }
         aidlab.disconnect()
+        #expect(!aidlab.isConnected)
     }
     receiver.onDisconnect = nil
     radio.sessionFormat = .success(Data([3]))
@@ -75,7 +76,14 @@ import Testing
         let radio = Replay()
         radio.sessionFormat = failure
         let aidlab = Aidlab(transport: radio)
-        await #expect(throws: AidlabError.self) { try await aidlab.connect(delegate: Receiver()) }
+        await #expect {
+            try await aidlab.connect(delegate: Receiver())
+        } throws: { error in
+            switch (failure, error as? AidlabError) {
+            case (.success, .invalidData?), (.failure, .transport?): true
+            default: false
+            }
+        }
         #expect(radio.sessionFormatReads == 1)
     }
 }

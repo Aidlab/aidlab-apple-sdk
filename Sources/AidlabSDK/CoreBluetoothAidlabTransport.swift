@@ -532,7 +532,7 @@ final class CoreBluetoothAidlabTransport: NSObject, AidlabTransport, CoreBluetoo
     }
 }
 
-extension CoreBluetoothAidlabTransport: ConfirmedNotifications, CharacteristicDiscovery {
+extension CoreBluetoothAidlabTransport: ConfirmedNotifications {
     func hasCharacteristic(_ uuid: CBUUID, service: CBUUID) -> Bool {
         withLock { characteristicsByUuid[uuid]?.service?.uuid == service }
     }

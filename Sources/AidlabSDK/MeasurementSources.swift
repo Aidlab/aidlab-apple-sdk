@@ -72,8 +72,13 @@ public final class Aidlab {
         self.init(device: Device(transport: transport))
     }
 
+    /// Whether connection setup has completed and the link remains open.
+    public var isConnected: Bool {
+        device.connectionPhase == .connected && device.resetReason == nil && device.aidlabSDK != nil
+    }
+
     public var capabilities: AidlabCapabilities {
-        guard device.connectionPhase == .connected, device.resetReason == nil, device.aidlabSDK != nil else {
+        guard isConnected else {
             return .disconnected
         }
         return device.capabilities
@@ -106,10 +111,11 @@ public final class Aidlab {
     public func disconnect() { device.disconnect() }
 
     /// Replaces all three selections. Unsupported choices fail before the device receives a command.
-    /// Activity adds both live and stored activity. ECG and sleep detectors can save events even with empty store.
+    /// Activity adds activity to live, and to store unless it is empty.
+    /// On Aidlab 2, ECG and sleep events are recorded while live streaming is off, unless store is empty.
     @discardableResult
     public func collect(live: [AidlabMeasurement], store: [AidlabMeasurement], events: [EventType] = []) async throws -> UInt16? {
-        guard device.connectionPhase == .connected, device.resetReason == nil, device.aidlabSDK != nil else {
+        guard isConnected else {
             throw AidlabError.notConnected
         }
         let current = device.capabilities

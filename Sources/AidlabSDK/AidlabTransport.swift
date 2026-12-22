@@ -21,10 +21,14 @@ public protocol AidlabTransport: AnyObject {
 
     func startNotifications(_ uuid: CBUUID, onData: @escaping (Data) -> Void, onError: @escaping (Error) -> Void)
     func stopNotifications(_ uuid: CBUUID)
+
+    /// Whether the connected peripheral has the characteristic; read after `connect` completes.
+    /// Defaults to `false`, which keeps the standard recording format.
+    func hasCharacteristic(_ uuid: CBUUID, service: CBUUID) -> Bool
 }
 
-package protocol CharacteristicDiscovery: AidlabTransport {
-    func hasCharacteristic(_ uuid: CBUUID, service: CBUUID) -> Bool
+public extension AidlabTransport {
+    func hasCharacteristic(_: CBUUID, service _: CBUUID) -> Bool { false }
 }
 
 protocol CoreBluetoothLifecycleForwarding: AnyObject {

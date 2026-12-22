@@ -164,7 +164,7 @@ final class Replay: AidlabTransport, @unchecked Sendable {
     }
 }
 
-extension Replay: ConfirmedNotifications, CharacteristicDiscovery {
+extension Replay: ConfirmedNotifications {
     func hasCharacteristic(_ uuid: CBUUID, service: CBUUID) -> Bool {
         sessionFormat != nil && uuid == sessionFormatUUID && service.uuidString == "44366E80-CF3A-11E1-9AB4-0002A5D5C51B"
     }
